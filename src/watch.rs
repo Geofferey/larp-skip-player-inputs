@@ -43,6 +43,31 @@ fn player_code_matches(base: usize) -> bool {
     at(PLAYER_CALL_AT, 8) == Some(&PLAYER_CALL[..]) && at(SET_TRANSITION_AT, 4) == Some(&SET_TRANSITION[..])
 }
 
+/// The user service (+0x9ab3020) field +0x564: 1 while the controller dialog
+/// was up, 0 after it was dismissed (0.7.2's comparison).
+const CONTROLLER_FLAG: usize = 0x09ab_3584;
+
+/// The engaged pad index (u32; +0x5268610 returns it, 0..3 valid).
+const ENGAGED_PAD: usize = 0x06c3_1b50;
+/// The pads table: 4 entries of 0x150 bytes; flags byte at +0x144, bit 1 connected (+0x5229610).
+const PADS: usize = 0x0984_82b8;
+const PAD_SIZE: usize = 0x150;
+const PAD_FLAGS: usize = 0x144;
+
+/// Sets the screen's transition id to what PLAYER sets, if it is still 0 (0.6.0's skip; no controller step).
+fn set_transition(object: usize, t: f32) {
+    let id_at = object + 0x18;
+    match read_usize(id_at).map(|v| v as u32) {
+        Some(0) => {
+            // SAFETY: the screen object's 4-byte transition id, found by its class's PLAYER
+            // handler; the store is the one the handler itself makes.
+            unsafe { (id_at as *mut u32).write_volatile(TRANSITION_TO_GAME) };
+            log::line(&format!("[{t:8.2}s] start screen object {object:#x}: transition id set to {TRANSITION_TO_GAME:#010x}."));
+        }
+        other => log::line(&format!("[{t:8.2}s] the start screen's transition id is {other:?}, not 0; left alone.")),
+    }
+}
+
 /// The start screen's object: the app object whose vtable holds the PLAYER handler.
 fn start_screen_object(base: usize) -> Option<usize> {
     for (_, layer) in manager_queues(base) {
@@ -230,6 +255,14 @@ fn run(base: usize, mode: Mode) {
     let mut skip_seen: Option<Instant> = None;
     let mut skip_written: Option<Instant> = None;
     let mut skip_missing_logged = false;
+    let mut skip_object = 0usize;
+    let mut last_pads: Option<(u32, Vec<u8>)> = None;
+    let mut dialog_diff: Option<crate::diff::Diff> = None;
+    let mut dialog_since: Option<Instant> = None;
+    let mut dialog_done = false;
+    let mut controller_watch_armed: Option<Instant> = None;
+    let mut event_logged = false;
+    let mut fallback_used = false;
     let mut diff: Option<crate::diff::Diff> = None;
     let mut diff_done = false;
     let mut gate_on = false;
@@ -257,6 +290,68 @@ fn run(base: usize, mode: Mode) {
             screen_since = None;
         }
 
+        // Controller state (step 2b): the engaged pad index (+0x6c31b50, read by
+        // +0x5268610) and each pad's flags byte (+0x144 of 0x150-byte entries at
+        // +0x98482b8; bit 1 = connected, per +0x5229610). Logged on change.
+        if matches!(mode, Mode::Transition) {
+            let pad_index = read_usize(base + ENGAGED_PAD).map_or(u32::MAX, |v| v as u32);
+            let flags: Vec<u8> = (0..4)
+                .map(|i| read_usize(base + PADS + i * PAD_SIZE + PAD_FLAGS).map_or(0xee, |v| v as u8))
+                .collect();
+            let now_pads = (pad_index, flags);
+            if last_pads.as_ref() != Some(&now_pads) {
+                log::line(&format!(
+                    "[{:8.2}s] controller: engaged pad {:#x}; pad flags {} (bit 1 = connected){}",
+                    started.elapsed().as_secs_f32(),
+                    now_pads.0,
+                    now_pads.1.iter().map(|f| format!("{f:#04x}")).collect::<Vec<_>>().join(" "),
+                    if on_screen { "; start screen up" } else { "" }
+                ));
+                last_pads = Some(now_pads);
+            }
+        }
+
+        // Step 2d: the user service's field +0x564 (+0x9ab3584) went 1 -> 0 when
+        // the controller dialog was dismissed. Watch every write to it from the
+        // start, re-arming each second so threads created later are covered.
+        if matches!(mode, Mode::Transition) && controller_watch_armed.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            if controller_watch_armed.is_none() {
+                log::line(&format!(
+                    "[{:8.2}s] watching writes to the user service's +0x564 (+{CONTROLLER_FLAG:#x}), now {}.",
+                    started.elapsed().as_secs_f32(),
+                    bytes_at(base + CONTROLLER_FLAG, 4)
+                ));
+            }
+            watchpoint::arm(&[(base + CONTROLLER_FLAG, watchpoint::Kind::Write(4))]);
+            controller_watch_armed = Some(Instant::now());
+        }
+
+        // Step 2c: after the skip, compare .data around the press that dismisses
+        // the "connect a controller" dialog (any pad button, or Enter/Space/Shift).
+        if false && matches!(mode, Mode::Transition) && skip_done && skip_written.is_none() && !dialog_done {
+            match dialog_diff.as_mut() {
+                None => {
+                    log::line(&format!(
+                        "[{:8.2}s] copying .data until a button is pressed (dismiss the controller dialog after about 3 s).",
+                        started.elapsed().as_secs_f32()
+                    ));
+                    dialog_diff = Some(crate::diff::Diff::start(base));
+                    dialog_since = Some(Instant::now());
+                }
+                Some(d) => {
+                    let ready = dialog_since.is_some_and(|s| s.elapsed() > Duration::from_secs(2));
+                    if ready && crate::input::any_button_down() {
+                        if let Some(d) = dialog_diff.take() {
+                            d.finish_into(started.elapsed().as_secs_f32(), "larp-skip-player-account.dialog.diff");
+                        }
+                        dialog_done = true;
+                    } else {
+                        d.tick();
+                    }
+                }
+            }
+        }
+
         // The skip: once the screen has been up a moment, set its transition
         // id to what PLAYER sets; the game moves on by itself.
         if matches!(mode, Mode::Transition) && !skip_done {
@@ -268,19 +363,18 @@ fn run(base: usize, mode: Mode) {
                         log::line(&format!("[{t:8.2}s] the PLAYER code is not as expected; nothing changed. Press PLAYER as usual."));
                         skip_done = true;
                     } else if let Some(object) = start_screen_object(base) {
-                        let id_at = object + 0x18;
-                        let now_id = read_usize(id_at).map(|v| v as u32);
-                        if now_id == Some(0) {
-                            // SAFETY: the screen object's 4-byte transition id, found by its class's
-                            // PLAYER handler; the store is the one the handler itself makes.
-                            unsafe { (id_at as *mut u32).write_volatile(TRANSITION_TO_GAME) };
+                        if crate::skip::installed() && crate::player::matches(base) {
+                            // The screen's own handler, with a PLAYER event, on the main thread:
+                            // it ties the controller to the user and sets the transition.
+                            crate::player::request(base, object);
                             log::line(&format!(
-                                "[{t:8.2}s] start screen object {object:#x}: transition id set to {TRANSITION_TO_GAME:#010x}, as PLAYER does."
+                                "[{t:8.2}s] start screen object {object:#x}: PLAYER event asked for (delivered on the next frame)."
                             ));
-                            skip_written = Some(Instant::now());
+                            skip_object = object;
                         } else {
-                            log::line(&format!("[{t:8.2}s] the start screen's transition id is {now_id:?}, not 0; left alone."));
+                            set_transition(object, t);
                         }
+                        skip_written = Some(Instant::now());
                         skip_done = true;
                     } else if !skip_missing_logged {
                         log::line(&format!("[{t:8.2}s] the start screen's object was not found yet."));
@@ -292,15 +386,25 @@ fn run(base: usize, mode: Mode) {
             }
         }
         if let Some(w) = skip_written {
+            let t = started.elapsed().as_secs_f32();
+            if crate::player::STATE.load(Ordering::Acquire) == 2 && !event_logged {
+                log::line(&format!("[{t:8.2}s] the PLAYER event was handled by the screen."));
+                event_logged = true;
+            }
             if !on_screen {
                 log::line(&format!(
-                    "[{:8.2}s] SKIPPED: the ACCOUNT PICKER / PLAYER screen is gone {} ms after the transition id was set.",
-                    started.elapsed().as_secs_f32(),
-                    w.elapsed().as_millis()
+                    "[{t:8.2}s] SKIPPED: the ACCOUNT PICKER / PLAYER screen is gone {} ms after the skip{}.",
+                    w.elapsed().as_millis(),
+                    if fallback_used { " (fallback: transition id only)" } else { "" }
                 ));
                 skip_written = None;
-            } else if w.elapsed() > Duration::from_secs(5) {
-                log::line("the screen is still up 5 s after the transition id was set. Press PLAYER as usual.");
+            } else if skip_object != 0 && !fallback_used && w.elapsed() > Duration::from_secs(2) {
+                // The event did not move the screen: set the transition directly, as 0.6.0 did.
+                log::line(&format!("[{t:8.2}s] the screen is still up 2 s after the event; setting the transition id directly."));
+                set_transition(skip_object, t);
+                fallback_used = true;
+            } else if w.elapsed() > Duration::from_secs(6) {
+                log::line("the screen is still up 6 s after the skip. Press PLAYER as usual.");
                 skip_written = None;
             }
         }
@@ -513,6 +617,9 @@ fn run(base: usize, mode: Mode) {
                     if on_screen { "" } else { "  (screen gone)" }
                 ));
                 log::line(&format!("      call chain: {key}"));
+                if matches!(mode, Mode::Transition) {
+                    log::line(&format!("      user service +0x564 now {}", bytes_at(base + CONTROLLER_FLAG, 4)));
+                }
                 log::line(&format!("      rcx's vtable {}", rva(base, size, hit.rcx_vtable as usize)));
                 if hit.rdx_read {
                     for (row, chunk) in hit.rdx_bytes.chunks(16).enumerate() {

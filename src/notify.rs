@@ -158,11 +158,17 @@ fn start(base: usize) {
         return;
     }
     if !WATCH.load(Ordering::Acquire) && !POP.load(Ordering::Acquire) && !JMP.load(Ordering::Acquire) {
-        log::say("Skip Player Account: the ACCOUNT PICKER / PLAYER screen will be skipped.");
+        // The per-frame trampoline delivers the PLAYER event on the main thread.
+        // SAFETY: the matched title, mapped and not yet running.
+        match unsafe { skip::install(base) } {
+            Ok(()) => log::say("Skip Player Account: the ACCOUNT PICKER / PLAYER screen will be skipped."),
+            Err(_) => log::say("Skip Player Account: no frame hook; the screen will be skipped without its controller step."),
+        }
         watch::start(base, watch::Mode::Transition);
         return;
     }
     if JMP.load(Ordering::Acquire) {
+        skip::POP_ENABLED.store(true, Ordering::Release);
         // SAFETY: the matched title, mapped and not yet running.
         let _ = unsafe { skip::install(base) };
         watch::start(base, watch::Mode::Gate);
@@ -178,6 +184,7 @@ fn start(base: usize) {
         watch::start(base, watch::Mode::Gate);
         return;
     }
+    skip::POP_ENABLED.store(true, Ordering::Release);
     // SAFETY: the matched title, mapped and not yet running.
     match unsafe { skip::install(base) } {
         Ok(()) => {

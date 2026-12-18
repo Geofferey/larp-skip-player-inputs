@@ -79,7 +79,12 @@ impl Diff {
     }
 
     /// The screen is gone: log what changed now and never while it was up.
-    pub fn finish(mut self, when: f32) {
+    pub fn finish(self, when: f32) {
+        self.finish_into(when, "larp-skip-player-account.diff");
+    }
+
+    /// As [`Diff::finish`], writing the full list to `file` beside the log.
+    pub fn finish_into(mut self, when: f32, file: &str) {
         let since_last = self.taken.elapsed();
         let now = self.copy();
         let noisy = self.noise.iter().filter(|&&n| n).count();
@@ -99,7 +104,7 @@ impl Diff {
             bytes.extend_from_slice(&self.last[i].to_le_bytes());
             bytes.extend_from_slice(&now[i].to_le_bytes());
         }
-        match log::write_beside("larp-skip-player-account.diff", &bytes) {
+        match log::write_beside(file, &bytes) {
             Ok(path) => log::line(&format!("      all of them are in {path}")),
             Err(e) => log::line(&format!("      the full list could not be written: {e}")),
         }

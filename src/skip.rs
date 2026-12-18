@@ -40,6 +40,8 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
 /// Set once the screen has been popped, or once it can no longer appear.
 pub static DONE: AtomicBool = AtomicBool::new(false);
+/// Whether the per-frame hook also pops the screen state (`LARP_SKIP_PLAYER_ACCOUNT=pop`).
+pub static POP_ENABLED: AtomicBool = AtomicBool::new(false);
 /// What happened, for the watcher to log: 0 nothing yet, 1 popped, 2 pop refused.
 pub static OUTCOME: AtomicUsize = AtomicUsize::new(0);
 static LAST_LOOK: AtomicU64 = AtomicU64::new(0);
@@ -149,15 +151,24 @@ pub unsafe fn install(base: usize) -> Result<(), &'static str> {
         VirtualProtect(site as *const _, 5, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), site as *const _, 5);
     }
+    INSTALLED.store(true, Ordering::Release);
     Ok(())
 }
+
+/// Whether the per-frame trampoline is in place.
+pub fn installed() -> bool {
+    INSTALLED.load(Ordering::Acquire)
+}
+
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// How many frames the hook ran (for the log).
 pub static CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Once a frame on the main thread, before the game update: maybe leave the screen.
 unsafe extern "system" fn frame() {
-    if !DONE.load(Ordering::Acquire) {
+    crate::player::on_frame();
+    if POP_ENABLED.load(Ordering::Acquire) && !DONE.load(Ordering::Acquire) {
         CALLS.fetch_add(1, Ordering::Relaxed);
         look();
     }
