@@ -45,7 +45,9 @@ const fn wide<const N: usize>(text: &str) -> [u16; N] {
 
 const NTDLL: [u16; 10] = wide("ntdll.dll");
 const REGISTER_NAME: &[u8] = b"LdrRegisterDllNotification\0";
-const SWITCH: [u16; 26] = wide("LARP_SKIP_PLAYER_ACCOUNT");
+const SWITCH: [u16; 25] = wide("LARP_SKIP_PLAYER_INPUTS");
+/// The 1.0.0 name, still read when the new one is not set.
+const OLD_SWITCH: [u16; 26] = wide("LARP_SKIP_PLAYER_ACCOUNT");
 
 /// Once the title is found, the skip is installed once.
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -64,18 +66,20 @@ fn register_function() -> Option<Register> {
     }
 }
 
-/// On unless `LARP_SKIP_PLAYER_ACCOUNT=0` (spaces around it ignored).
+/// On unless `LARP_SKIP_PLAYER_INPUTS=0` (spaces around it ignored).
 pub fn wanted(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
 }
 
-fn switch_value() -> Option<String> {
+fn variable(name: &[u16]) -> Option<String> {
     let mut buffer = [0u16; 64];
     // SAFETY: a NUL-terminated name and a local buffer of its length.
-    let len = unsafe {
-        GetEnvironmentVariableW(SWITCH.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
-    } as usize;
+    let len = unsafe { GetEnvironmentVariableW(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
     (len > 0 && len < buffer.len()).then(|| String::from_utf16_lossy(&buffer[..len]))
+}
+
+fn switch_value() -> Option<String> {
+    variable(&SWITCH).or_else(|| variable(&OLD_SWITCH))
 }
 
 /// CRT constructor: runs when the runner loads this DLL from `mods`.
@@ -84,17 +88,17 @@ fn switch_value() -> Option<String> {
 /// Called by the C runtime during DLL initialization, under the loader lock.
 pub unsafe extern "C" fn init() {
     if !wanted(switch_value().as_deref()) {
-        log::say("Skip Player Account: off (LARP_SKIP_PLAYER_ACCOUNT=0).");
+        log::say("Skip Player Inputs: off (LARP_SKIP_PLAYER_INPUTS=0).");
         return;
     }
     let Some(register) = register_function() else {
-        log::say("Skip Player Account: loader notifications unavailable; nothing done.");
+        log::say("Skip Player Inputs: loader notifications unavailable; nothing done.");
         return;
     };
     let mut cookie = ptr::null_mut();
     // SAFETY: registration is process-wide and the callback is 'static.
     if unsafe { register(0, Some(notification), ptr::null_mut(), &mut cookie) } < 0 {
-        log::say("Skip Player Account: loader notifications unavailable; nothing done.");
+        log::say("Skip Player Inputs: loader notifications unavailable; nothing done.");
         return;
     }
     // A host that loads mods after the title is already mapped: check now.
@@ -124,9 +128,9 @@ fn start(base: usize) {
     }
     // SAFETY: the matched title, mapped and not yet running.
     match unsafe { skip::install(base) } {
-        Ok(()) => log::say("Skip Player Account: the ACCOUNT PICKER / PLAYER screen will be skipped."),
+        Ok(()) => log::say("Skip Player Inputs: the ACCOUNT PICKER / PLAYER screen will be skipped."),
         Err(why) => {
-            log::say("Skip Player Account: this title build is not the one supported; nothing changed.");
+            log::say("Skip Player Inputs: this title build is not the one supported; nothing changed.");
             log::say(why);
         }
     }

@@ -24,12 +24,12 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: larp_skip_player_account
-          path: target/release/larp_skip_player_account.dll
+          name: larp_skip_player_inputs
+          path: target/release/larp_skip_player_inputs.dll
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/larp_skip_player_account.dll
+          files: target/release/larp_skip_player_inputs.dll
           generate_release_notes: true

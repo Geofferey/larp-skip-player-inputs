@@ -26,12 +26,26 @@ const GAME_UPDATE: usize = 0x0225_7700;
 const GAME_UPDATE_CODE: [u8; 16] =
     [0x56, 0x48, 0x83, 0xEC, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20, 0x80, 0x3D, 0xC3, 0xC7, 0x1F];
 
-/// How long the screen is current before PLAYER, so it has entered fully.
+/// PLAYER goes in as soon as the screen's app is running; if that state is
+/// never read, after the screen has been current this long.
 const SETTLE_MS: u64 = 300;
-/// How often the flow looks.
-const LOOK_EVERY_MS: u64 = 16;
-/// How long after PLAYER the screen may still be current before giving up.
-const GONE_WITHIN_MS: u64 = 3000;
+/// How often the flow looks, at most: about every frame (the call it hooks
+/// can run more than once a frame; the reads stop once it is done).
+const LOOK_EVERY_US: u64 = 2000;
+
+/// Microseconds on the precise clock (GetTickCount64 moves in ~16 ms steps).
+fn micros() -> u64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+/// How long after the first PLAYER the screen may still be current before giving up.
+const GONE_WITHIN_MS: u64 = 5000;
+/// While the screen is running and its transition is still unset, PLAYER is
+/// handed over again this often: a screen that has only just started
+/// running can drop it (1.0.1's first try at 0 ms was dropped).
+const RETRY_EVERY_MS: u64 = 50;
+/// The screen object's transition id; PLAYER sets it (to 0x3ccaf19b).
+const TRANSITION: usize = 0x18;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -45,6 +59,9 @@ static LAST_LOOK: AtomicU64 = AtomicU64::new(0);
 /// When the screen became current (0: not current).
 static SEEN_AT: AtomicU64 = AtomicU64::new(0);
 static DELIVERED_AT: AtomicU64 = AtomicU64::new(0);
+static LAST_TRY: AtomicU64 = AtomicU64::new(0);
+static TRIES: AtomicU64 = AtomicU64::new(0);
+static TAKEN_LOGGED: AtomicBool = AtomicBool::new(false);
 static BOOT_SEEN: AtomicBool = AtomicBool::new(false);
 static NOT_FOUND_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -178,12 +195,13 @@ unsafe extern "system" fn frame() {
     if PHASE.load(Ordering::Acquire) == DONE {
         return;
     }
-    let now = now();
+    let tick = micros();
     let last = LAST_LOOK.load(Ordering::Relaxed);
-    if now.wrapping_sub(last) < LOOK_EVERY_MS {
+    if last != 0 && tick.wrapping_sub(last) < LOOK_EVERY_US {
         return;
     }
-    LAST_LOOK.store(now, Ordering::Relaxed);
+    LAST_LOOK.store(tick.max(1), Ordering::Relaxed);
+    let now = tick / 1000 + 1; // ms; never 0, which marks "not seen"
     let (base, size) = (BASE.load(Ordering::Acquire), SIZE.load(Ordering::Acquire));
     // SAFETY: the title image the hook was installed in, on its main thread.
     let current = unsafe { boot_flow::current(base, size) };
@@ -203,26 +221,31 @@ unsafe extern "system" fn frame() {
                 SEEN_AT.store(0, Ordering::Release);
                 return;
             }
-            let seen = SEEN_AT.load(Ordering::Acquire);
+            let mut seen = SEEN_AT.load(Ordering::Acquire);
             if seen == 0 {
+                seen = now;
                 SEEN_AT.store(now, Ordering::Release);
-                return;
             }
-            if now.wrapping_sub(seen) < SETTLE_MS {
-                return;
-            }
-            let Some(screen) = ui::object_with(base, base + player::HANDLER) else {
-                if now.wrapping_sub(seen) > GONE_WITHIN_MS && !NOT_FOUND_LOGGED.swap(true, Ordering::AcqRel) {
+            let up = now.wrapping_sub(seen);
+            let Some((screen, state)) = ui::screen_with(base, base + player::HANDLER) else {
+                if up > GONE_WITHIN_MS && !NOT_FOUND_LOGGED.swap(true, Ordering::AcqRel) {
                     say("the start screen is up but its object was not found; still looking.");
                 }
                 return;
             };
+            // As soon as the screen's app is running (the layer then acts on
+            // its transition); the timer only in case that is never read.
+            let running = state == ui::RUNNING;
+            if !running && up < SETTLE_MS {
+                return;
+            }
             // SAFETY: checked at install (`player::matches`, `assign::matches`);
             // the screen's object, found by its class's handler; the main thread.
             unsafe { player::deliver(base, screen) };
             let outcome = unsafe { assign::run(base) };
             say(&format!(
-                "PLAYER handed to the start screen; player 1's controller: {}.",
+                "PLAYER handed to the start screen {up} ms after it was up ({}); player 1's controller: {}.",
+                if running { "its app running" } else { "after the timer" },
                 match outcome {
                     assign::Outcome::Assigned => "assigned",
                     assign::Outcome::NothingPending => "nothing was pending",
@@ -230,19 +253,41 @@ unsafe extern "system" fn frame() {
                 }
             ));
             DELIVERED_AT.store(now, Ordering::Release);
+            LAST_TRY.store(now, Ordering::Release);
+            TRIES.store(1, Ordering::Release);
             PHASE.store(DELIVERED, Ordering::Release);
         }
         DELIVERED => {
             let since = now.wrapping_sub(DELIVERED_AT.load(Ordering::Acquire));
+            let tries = TRIES.load(Ordering::Acquire);
             if !on_screen {
                 say(&format!(
-                    "SKIPPED: the start screen is gone {since} ms after PLAYER; pending controllers now {:?}.",
+                    "SKIPPED: the start screen is gone {since} ms after the first PLAYER ({tries} handed over); pending controllers now {:?}.",
                     assign::pending(base)
                 ));
                 PHASE.store(DONE, Ordering::Release);
-            } else if since > GONE_WITHIN_MS {
-                say("the start screen is still up after PLAYER; press as usual.");
+                return;
+            }
+            if since > GONE_WITHIN_MS {
+                say(&format!("the start screen is still up {since} ms after PLAYER ({tries} handed over); press as usual."));
                 PHASE.store(DONE, Ordering::Release);
+                return;
+            }
+            let Some((screen, state)) = ui::screen_with(base, base + player::HANDLER) else { return };
+            let transition = boot_flow::read::<u32>(screen + TRANSITION).unwrap_or(0);
+            if transition != 0 || state != ui::RUNNING {
+                if !TAKEN_LOGGED.swap(true, Ordering::AcqRel) {
+                    say(&format!(
+                        "the start screen took PLAYER {since} ms after the first one ({tries} handed over; transition {transition:#010x}, app state {state})."
+                    ));
+                }
+                return;
+            }
+            if now.wrapping_sub(LAST_TRY.load(Ordering::Acquire)) >= RETRY_EVERY_MS {
+                LAST_TRY.store(now, Ordering::Release);
+                TRIES.store(tries + 1, Ordering::Release);
+                // SAFETY: as for the first one: the checked handler, the screen's object, the main thread.
+                unsafe { player::deliver(base, screen) };
             }
         }
         _ => {}

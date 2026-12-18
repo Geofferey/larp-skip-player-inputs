@@ -1,4 +1,4 @@
-//! Skip Player Account: a standalone native mod for LARP-based runners.
+//! Skip Player Inputs: a standalone native mod for LARP-based runners.
 //!
 //! The runner loads every `.dll` in `mods` before the title starts (the
 //! convention shared by Vodka, LarpCity and other forks). This DLL registers

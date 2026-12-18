@@ -37,19 +37,25 @@ fn layers(base: usize) -> Vec<usize> {
     out
 }
 
-/// The screen objects of a layer's apps.
-fn objects(layer: usize) -> impl Iterator<Item = usize> {
+/// An app's lifecycle state (+0x58): the layer acts on a screen's transition
+/// only while its app is running.
+pub const RUNNING: u32 = 2;
+
+/// A layer's apps: (screen object at +0x40, lifecycle state at +0x58).
+fn apps(layer: usize) -> impl Iterator<Item = (usize, u32)> {
     let count = read::<u16>(layer + 0xe0).unwrap_or(0).min(32) as usize;
     let array = read::<usize>(layer + 0xd8).unwrap_or(0);
     (0..count).filter_map(move |i| {
         let app = read::<usize>(array + i * 8).filter(|&a| a != 0)?;
-        read::<usize>(app + 0x40).filter(|&o| o != 0)
+        let object = read::<usize>(app + 0x40).filter(|&o| o != 0)?;
+        Some((object, read::<u32>(app + 0x58)?))
     })
 }
 
-/// The first screen object whose class's vtable (its first 0x80 slots) holds `handler`.
-pub fn object_with(base: usize, handler: usize) -> Option<usize> {
-    layers(base).into_iter().flat_map(objects).find(|&object| {
+/// The first screen whose class's vtable (its first 0x80 slots) holds
+/// `handler`: its object and its app's lifecycle state.
+pub fn screen_with(base: usize, handler: usize) -> Option<(usize, u32)> {
+    layers(base).into_iter().flat_map(apps).find(|&(object, _)| {
         read::<usize>(object).is_some_and(|vtable| (0..0x80).any(|i| read::<usize>(vtable + i * 8) == Some(handler)))
     })
 }

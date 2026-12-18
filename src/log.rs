@@ -1,5 +1,5 @@
 //! Messages: fixed ones to the debugger and stderr (safe under the loader
-//! lock), and the skip's lines also to `larp-skip-player-account.log` next to
+//! lock), and the skip's lines also to `larp-skip-player-inputs.log` next to
 //! this DLL, made new for each run.
 
 use core::ffi::c_void;
@@ -46,7 +46,7 @@ pub fn say(message: &'static str) {
 
 static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
-/// The log file beside this DLL (`mods\larp-skip-player-account.log`).
+/// The log file beside this DLL (`mods\larp-skip-player-inputs.log`).
 fn open() -> Option<std::fs::File> {
     let mut module: Handle = ptr::null_mut();
     let mut buffer = [0u16; 1024];
@@ -58,8 +58,8 @@ fn open() -> Option<std::fs::File> {
         GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) as usize
     };
     let dll = std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
-    let mut file = std::fs::File::create(dll.with_file_name("larp-skip-player-account.log")).ok()?;
-    let _ = writeln!(file, "larp-skip-player-account {}", env!("CARGO_PKG_VERSION"));
+    let mut file = std::fs::File::create(dll.with_file_name("larp-skip-player-inputs.log")).ok()?;
+    let _ = writeln!(file, "larp-skip-player-inputs {}", env!("CARGO_PKG_VERSION"));
     Some(file)
 }
 
