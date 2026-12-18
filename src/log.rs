@@ -56,6 +56,27 @@ fn open() -> Option<std::fs::File> {
     std::fs::File::create(dll.with_file_name("larp-skip-player-account.log")).ok()
 }
 
+/// The folder this DLL is in.
+fn own_folder() -> Option<std::path::PathBuf> {
+    let mut module: Handle = ptr::null_mut();
+    let mut buffer = [0u16; 1024];
+    // SAFETY: an address inside this DLL, and a local buffer of its length.
+    let len = unsafe {
+        if GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, own_folder as *const u16, &mut module) == 0 {
+            return None;
+        }
+        GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) as usize
+    };
+    std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..len])).parent().map(|p| p.to_path_buf())
+}
+
+/// Writes `bytes` to the file `name` beside this DLL; returns its path.
+pub fn write_beside(name: &str, bytes: &[u8]) -> Result<String, String> {
+    let path = own_folder().ok_or("this DLL's folder is not known")?.join(name);
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
 /// A line to the log file, the debugger and stderr. Only from the watcher thread.
 pub fn line(text: &str) {
     let full = format!("{text}\n");

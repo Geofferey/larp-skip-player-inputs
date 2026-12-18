@@ -14,10 +14,14 @@
 #![cfg_attr(test, allow(dead_code))]
 
 mod boot_flow;
+mod diff;
+mod gate;
 mod image;
 mod log;
 mod notify;
+mod skip;
 mod watch;
+mod watchpoint;
 
 /// Runs when the runner loads this DLL, before the title is mapped.
 #[cfg(not(test))]

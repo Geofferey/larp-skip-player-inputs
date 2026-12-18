@@ -28,7 +28,11 @@ pub struct State {
 /// The stack as read, current state last.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Stack {
+    /// What the app's getter returns: its +8 is the machine; the game's pop takes it.
+    pub owner: usize,
     pub machine: usize,
+    /// The array of state pointers (`machine + 8` holds it).
+    pub array: usize,
     pub states: Vec<State>,
 }
 
@@ -114,5 +118,5 @@ pub unsafe fn sample(base: usize, image_size: usize) -> Option<Stack> {
             Some(State { object, vtable: read(object)?, hash: read(object + 8)? })
         })
         .collect();
-    Some(Stack { machine, states })
+    Some(Stack { owner, machine, array, states })
 }
