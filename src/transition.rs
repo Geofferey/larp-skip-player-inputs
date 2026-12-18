@@ -1,0 +1,146 @@
+//! The start screen's transition into the game: what comes after PLAYER.
+//!
+//! On PLAYER the start screen's handler (+0x27ed5f0) only stores the
+//! transition [`TO_GAME`] on the screen (`screen + 0x18`). The layer's
+//! per-app update (+0x8ce070) then looks it up in the app's transition table
+//! (groups count at `app + 0x30`, table at `app + 0x38`, +0x402ec60) and the
+//! layer starts it: `+0x402e8a0(layer, app, entry)`. That is what this module
+//! does, with no event: the same lookup, the same start.
+//!
+//! The start refuses while the layer's transition queue (count `layer +
+//! 0xfc`, 0xc0-byte entries at `layer + 0x100`) is still running the
+//! screen's own opening transition: its last entry has a current app (+0x10),
+//! or a next app (+0x18) in state 2 (+0xac), or the layer has a pending one
+//! (+0x108); unless that next app may be cut short (+0xa9). A press in that
+//! time is dropped as well. [`accepting`] asks those same questions, so the
+//! transition is started once, on the first frame the layer takes it.
+
+use crate::boot_flow::{code_is, read};
+
+/// The start screen's UI event handler: its class is found by it.
+pub const HANDLER: usize = 0x027e_d5f0;
+const HANDLER_CODE: [u8; 16] =
+    [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x8D, 0x5C, 0x24, 0x30, 0x48, 0x89, 0xCE, 0x48];
+/// In the handler, on PLAYER: `mov rcx, rsi; mov edx, 0x3ccaf19b` (then the store).
+const HANDLER_SETS: usize = 0x027e_d6e2;
+const HANDLER_SETS_CODE: [u8; 8] = [0x48, 0x89, 0xF1, 0xBA, 0x9B, 0xF1, 0xCA, 0x3C];
+/// The transition PLAYER stores on the screen.
+pub const TO_GAME: u32 = 0x3cca_f19b;
+
+/// The per-app update's lookup of a stored transition:
+/// `mov ecx,[rdi+0x18]; call +0xb21db0; ... mov ecx,[rbx+0x30]; mov rdx,[rbx+0x38]; call +0x402ec60`.
+const UPDATE_LOOKUP: usize = 0x008c_e092;
+#[rustfmt::skip]
+const UPDATE_LOOKUP_CODE: [u8; 28] = [
+    0x8B, 0x4F, 0x18, 0xE8, 0x16, 0x3D, 0x25, 0x00, 0x45, 0x8B, 0x06, 0x45, 0x85, 0xC0, 0x74, 0x14,
+    0x8B, 0x4B, 0x30, 0x48, 0x8B, 0x53, 0x38, 0xE8, 0xB2, 0x0B, 0x76, 0x03,
+];
+/// The layer's processing: the found entry goes to the start
+/// (`mov rcx, rsi; mov rdx, rdi; mov r8, rax; call +0x402e8a0`).
+const PROCESS_STARTS: usize = 0x008c_e03b;
+const PROCESS_STARTS_CODE: [u8; 14] =
+    [0x48, 0x89, 0xF1, 0x48, 0x89, 0xFA, 0x49, 0x89, 0xC0, 0xE8, 0x57, 0x08, 0x76, 0x03];
+const LOOKUP: usize = 0x0402_ec60;
+const LOOKUP_CODE: [u8; 16] =
+    [0x56, 0x57, 0x41, 0xB9, 0xFF, 0xFF, 0xFF, 0xFF, 0x85, 0xC9, 0x74, 0x73, 0x45, 0x89, 0xC2, 0x44];
+
+/// `(layer, app, entry)`: its gate reads the queue (count +0xfc, entries
+/// +0x100), calls +0x45e630, +0x299090 on +0x108, +0x402ea00, +0x5de08c0.
+const START: usize = 0x0402_e8a0;
+#[rustfmt::skip]
+const START_CODE: [u8; 109] = [
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xD0, 0x00, 0x00, 0x00, 0x8B, 0xA9, 0xFC,
+    0x00, 0x00, 0x00, 0x4C, 0x8B, 0xB1, 0x00, 0x01, 0x00, 0x00, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCB,
+    0x4C, 0x89, 0xC7, 0x89, 0xE9, 0x4C, 0x89, 0xF2, 0xE8, 0x63, 0xFD, 0x42, 0xFC, 0x84, 0xC0, 0x75,
+    0x10, 0x48, 0x8B, 0x8B, 0x08, 0x01, 0x00, 0x00, 0xE8, 0xB3, 0xA7, 0x26, 0xFC, 0x84, 0xC0, 0x74,
+    0x2C, 0x89, 0xE9, 0x4C, 0x89, 0xF2, 0xE8, 0x15, 0x01, 0x00, 0x00, 0x84, 0xC0, 0x75, 0x10, 0x31,
+    0xC0, 0x48, 0x81, 0xC4, 0xD0, 0x00, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5E, 0xC3, 0x89,
+    0xE9, 0x4C, 0x89, 0xF2, 0xE8, 0xB7, 0x1F, 0xDB, 0x01, 0x84, 0xC0, 0x74, 0xE2,
+];
+/// The gate's queries, each a read of the queue's last entry.
+#[rustfmt::skip]
+const QUERIES: [(usize, &[u8]); 6] = [
+    // +0x45e640: current app, or else +0x45e6a0
+    (0x0045_e640, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xD6, 0x89, 0xCF, 0xE8, 0x20, 0x00, 0x00, 0x00,
+                    0x84, 0xC0, 0x75, 0x10, 0x89, 0xF9, 0x48, 0x89, 0xF2, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xE9]),
+    // +0x45e670: the current app is set
+    (0x0045_e670, &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x48,
+                    0x83, 0xC4, 0x28, 0xC3]),
+    // +0x45e690: the current app (+0x10)
+    (0x0045_e690, &[0xFF, 0xC9, 0x48, 0x8D, 0x04, 0x49, 0x48, 0xC1, 0xE0, 0x06, 0x48, 0x8B, 0x44, 0x02, 0x10, 0xC3]),
+    // +0x45e6a0: the next app is in state 2 (+0xac)
+    (0x0045_e6a0, &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x27, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x75, 0x07, 0x31, 0xC0,
+                    0x48, 0x83, 0xC4, 0x28, 0xC3, 0x83, 0xB8, 0xAC, 0x00, 0x00, 0x00, 0x02, 0x0F, 0x94, 0xC0]),
+    // +0x45e6d0: the next app (+0x18)
+    (0x0045_e6d0, &[0xFF, 0xC9, 0x48, 0x8D, 0x04, 0x49, 0x48, 0xC1, 0xE0, 0x06, 0x48, 0x8B, 0x44, 0x02, 0x18, 0xC3]),
+    // +0x5de08c0: the next app may be cut short (+0xa9)
+    (0x05de_08c0, &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x07, 0xDE, 0x67, 0xFA, 0x48, 0x85, 0xC0, 0x74, 0x0B, 0x8A, 0x80,
+                    0xA9, 0x00, 0x00, 0x00]),
+];
+
+/// Whether every piece of code this module relies on is as expected.
+pub fn matches(base: usize) -> bool {
+    code_is(base + HANDLER, &HANDLER_CODE)
+        && code_is(base + HANDLER_SETS, &HANDLER_SETS_CODE)
+        && code_is(base + UPDATE_LOOKUP, &UPDATE_LOOKUP_CODE)
+        && code_is(base + PROCESS_STARTS, &PROCESS_STARTS_CODE)
+        && code_is(base + LOOKUP, &LOOKUP_CODE)
+        && code_is(base + START, &START_CODE)
+        && QUERIES.iter().all(|&(rva, code)| code_is(base + rva, code))
+}
+
+/// Whether the layer takes a new transition now (the start's own gate).
+pub fn accepting(layer: usize) -> bool {
+    let (Some(count), Some(entries)) = (read::<u32>(layer + 0xfc), read::<usize>(layer + 0x100)) else {
+        return false;
+    };
+    let (current, next) = if count == 0 || entries == 0 {
+        (0, 0)
+    } else {
+        let last = entries + (count as usize - 1) * 0xc0;
+        match (read::<usize>(last + 0x10), read::<usize>(last + 0x18)) {
+            (Some(c), Some(n)) => (c, n),
+            _ => return false,
+        }
+    };
+    let next_running = next != 0 && read::<u32>(next + 0xac) == Some(2);
+    let pending = read::<usize>(layer + 0x108).unwrap_or(1) != 0;
+    let busy = current != 0 || next_running || pending;
+    !busy || (next != 0 && read::<u8>(next + 0xa9).is_some_and(|b| b != 0))
+}
+
+/// The screen app's entry for [`TO_GAME`] (the per-app update's lookup), if its table has it.
+///
+/// # Safety
+/// With [`matches`] true and `app` the start screen's app, on the main thread.
+unsafe fn entry(base: usize, app: usize) -> Option<usize> {
+    let (count, table) = (read::<u32>(app + 0x30)?, read::<usize>(app + 0x38)?);
+    if count == 0 || table == 0 {
+        return None;
+    }
+    // SAFETY: per the caller; the lookup only reads the app's own table, as its update does.
+    let found = unsafe {
+        let lookup: unsafe extern "system" fn(u32, usize, u32) -> usize = core::mem::transmute(base + LOOKUP);
+        lookup(count, table, TO_GAME)
+    };
+    (found != 0).then_some(found)
+}
+
+/// Starts the screen's transition into the game, as the layer does after
+/// PLAYER. False if the app's table has no such transition (nothing done).
+/// (The start's own return value is not a plain yes/no: the screen leaving
+/// is what tells.)
+///
+/// # Safety
+/// With [`matches`] true, `layer`/`app` the start screen's, [`accepting`]
+/// true, on the main thread before the game update.
+pub unsafe fn start(base: usize, layer: usize, app: usize) -> bool {
+    // SAFETY: per the caller.
+    let Some(entry) = (unsafe { entry(base, app) }) else { return false };
+    // SAFETY: per the caller: the layer's own start, with its layer, the app and the app's entry.
+    unsafe {
+        let start: unsafe extern "system" fn(usize, usize, usize) = core::mem::transmute(base + START);
+        start(layer, app, entry);
+    }
+    true
+}

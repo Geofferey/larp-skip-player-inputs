@@ -2,14 +2,17 @@
 //!
 //! The main loop's call of the game update (`+0x11f744: call +0x2257700`, once
 //! a frame) is redirected through a trampoline that saves the call's argument
-//! registers, runs [`frame`], restores them and goes on to the update. About
-//! every 16 ms, until it is done, [`frame`] reads `boot_flow`'s current state:
+//! registers, runs [`frame`], restores them and goes on to the update. Until
+//! it is done, [`frame`] reads `boot_flow`'s current state:
 //!
-//! 1. Once the ACCOUNT PICKER / PLAYER screen has been current for
-//!    [`SETTLE_MS`], it finds the screen's object, hands it PLAYER
-//!    ([`crate::player`]) and gives player 1 the pending controller
-//!    ([`crate::assign`]), as a real press does.
-//! 2. It logs when the screen is gone, and stops.
+//! 1. While the ACCOUNT PICKER / PLAYER screen is current, it asks the
+//!    layer's own gate whether it takes a new transition
+//!    ([`transition::accepting`]: the screen's opening transition is done).
+//!    On the first frame it does, it starts the screen's transition into the
+//!    game, once, the way the layer does after PLAYER ([`transition::start`]).
+//!    No event is made.
+//! 2. From then on, on the first frame a controller is pending, it gives it to
+//!    player 1 ([`crate::assign`]), once, as a real press does.
 //!
 //! If `boot_flow` ends without the screen, it stops without doing anything.
 //! After that the trampoline only forwards (one atomic load a frame).
@@ -18,7 +21,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::boot_flow::{self, INITIAL_INTERACTION};
-use crate::{assign, image, log, player, ui};
+use crate::{assign, image, log, transition, ui};
 
 /// The main loop's call of the game update, once a frame.
 const FRAME_CALL_SITE: usize = 0x0011_f744;
@@ -26,44 +29,32 @@ const GAME_UPDATE: usize = 0x0225_7700;
 const GAME_UPDATE_CODE: [u8; 16] =
     [0x56, 0x48, 0x83, 0xEC, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20, 0x80, 0x3D, 0xC3, 0xC7, 0x1F];
 
-/// PLAYER goes in as soon as the screen's app is running; if that state is
-/// never read, after the screen has been current this long.
-const SETTLE_MS: u64 = 300;
-/// How often the flow looks, at most: about every frame (the call it hooks
-/// can run more than once a frame; the reads stop once it is done).
-const LOOK_EVERY_US: u64 = 2000;
-
-/// Microseconds on the precise clock (GetTickCount64 moves in ~16 ms steps).
-fn micros() -> u64 {
-    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
-}
-/// How long after the first PLAYER the screen may still be current before giving up.
-const GONE_WITHIN_MS: u64 = 5000;
-/// While the screen is running and its transition is still unset, PLAYER is
-/// handed over again this often: a screen that has only just started
-/// running can drop it (1.0.1's first try at 0 ms was dropped).
-const RETRY_EVERY_MS: u64 = 50;
-/// The screen object's transition id; PLAYER sets it (to 0x3ccaf19b).
-const TRANSITION: usize = 0x18;
+/// Only for the log: how long the screen may stay current after its transition started
+/// before the log says so (nothing is done again).
+const REPORT_AFTER_MS: u64 = 5000;
+/// Only for the log: how long after the transition started a pending controller is waited for.
+const ASSIGN_WITHIN_MS: u64 = 30_000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
 static STARTED_AT: AtomicU64 = AtomicU64::new(0);
 
+/// The screen step.
 const WAITING: u8 = 0;
 const DELIVERED: u8 = 1;
 const DONE: u8 = 2;
 static PHASE: AtomicU8 = AtomicU8::new(WAITING);
-static LAST_LOOK: AtomicU64 = AtomicU64::new(0);
-/// When the screen became current (0: not current).
+/// When the screen became current, and when its transition started (ms on [`now`]).
 static SEEN_AT: AtomicU64 = AtomicU64::new(0);
 static DELIVERED_AT: AtomicU64 = AtomicU64::new(0);
-static LAST_TRY: AtomicU64 = AtomicU64::new(0);
-static TRIES: AtomicU64 = AtomicU64::new(0);
-static TAKEN_LOGGED: AtomicBool = AtomicBool::new(false);
 static BOOT_SEEN: AtomicBool = AtomicBool::new(false);
 static NOT_FOUND_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// The controller step: not yet, waiting for a pending controller, finished.
+const NOT_YET: u8 = 0;
+const PENDING: u8 = 1;
+const FINISHED: u8 = 2;
+static ASSIGN: AtomicU8 = AtomicU8::new(NOT_YET);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -154,8 +145,8 @@ pub unsafe fn install(base: usize) -> Result<(), &'static str> {
     if !boot_flow::code_is(base + GAME_UPDATE, &GAME_UPDATE_CODE) {
         return Err("the game update is not the expected code");
     }
-    if !player::matches(base) {
-        return Err("the start screen's handler is not the expected code");
+    if !transition::matches(base) {
+        return Err("the start screen's transition code is not the expected code");
     }
     if !assign::matches(base) {
         return Err("the controller assignment is not the expected code");
@@ -192,106 +183,99 @@ pub unsafe fn install(base: usize) -> Result<(), &'static str> {
 
 /// Once a frame on the main thread, before the game update.
 unsafe extern "system" fn frame() {
-    if PHASE.load(Ordering::Acquire) == DONE {
+    let phase = PHASE.load(Ordering::Acquire);
+    let assign = ASSIGN.load(Ordering::Acquire);
+    if phase == DONE && assign != PENDING {
         return;
     }
-    let tick = micros();
-    let last = LAST_LOOK.load(Ordering::Relaxed);
-    if last != 0 && tick.wrapping_sub(last) < LOOK_EVERY_US {
-        return;
+    let now = now();
+    let base = BASE.load(Ordering::Acquire);
+    if phase != DONE {
+        // SAFETY: the title image the hook was installed in, on its main thread.
+        screen_step(base, now, unsafe { boot_flow::current(base, SIZE.load(Ordering::Acquire)) });
     }
-    LAST_LOOK.store(tick.max(1), Ordering::Relaxed);
-    let now = tick / 1000 + 1; // ms; never 0, which marks "not seen"
-    let (base, size) = (BASE.load(Ordering::Acquire), SIZE.load(Ordering::Acquire));
-    // SAFETY: the title image the hook was installed in, on its main thread.
-    let current = unsafe { boot_flow::current(base, size) };
+    if ASSIGN.load(Ordering::Acquire) == PENDING {
+        controller_step(base, now);
+    }
+}
+
+fn screen_step(base: usize, now: u64, current: Option<Option<u32>>) {
     let on_screen = current == Some(Some(INITIAL_INTERACTION));
     if current.is_some() {
         BOOT_SEEN.store(true, Ordering::Release);
     }
-
-    match PHASE.load(Ordering::Acquire) {
-        WAITING => {
-            if current.is_none() && BOOT_SEEN.load(Ordering::Acquire) {
-                say("boot_flow ended without the ACCOUNT PICKER / PLAYER screen; nothing done.");
-                PHASE.store(DONE, Ordering::Release);
-                return;
-            }
-            if !on_screen {
-                SEEN_AT.store(0, Ordering::Release);
-                return;
-            }
-            let mut seen = SEEN_AT.load(Ordering::Acquire);
-            if seen == 0 {
-                seen = now;
-                SEEN_AT.store(now, Ordering::Release);
-            }
-            let up = now.wrapping_sub(seen);
-            let Some((screen, state)) = ui::screen_with(base, base + player::HANDLER) else {
-                if up > GONE_WITHIN_MS && !NOT_FOUND_LOGGED.swap(true, Ordering::AcqRel) {
-                    say("the start screen is up but its object was not found; still looking.");
-                }
-                return;
-            };
-            // As soon as the screen's app is running (the layer then acts on
-            // its transition); the timer only in case that is never read.
-            let running = state == ui::RUNNING;
-            if !running && up < SETTLE_MS {
-                return;
-            }
-            // SAFETY: checked at install (`player::matches`, `assign::matches`);
-            // the screen's object, found by its class's handler; the main thread.
-            unsafe { player::deliver(base, screen) };
-            let outcome = unsafe { assign::run(base) };
-            say(&format!(
-                "PLAYER handed to the start screen {up} ms after it was up ({}); player 1's controller: {}.",
-                if running { "its app running" } else { "after the timer" },
-                match outcome {
-                    assign::Outcome::Assigned => "assigned",
-                    assign::Outcome::NothingPending => "nothing was pending",
-                    assign::Outcome::NotValid => "the pending entry was not valid; left to the game",
-                }
-            ));
-            DELIVERED_AT.store(now, Ordering::Release);
-            LAST_TRY.store(now, Ordering::Release);
-            TRIES.store(1, Ordering::Release);
-            PHASE.store(DELIVERED, Ordering::Release);
+    if PHASE.load(Ordering::Acquire) == DELIVERED {
+        let since = now.saturating_sub(DELIVERED_AT.load(Ordering::Acquire));
+        if !on_screen {
+            say(&format!("SKIPPED: the start screen is gone {since} ms after its transition started."));
+            PHASE.store(DONE, Ordering::Release);
+        } else if since > REPORT_AFTER_MS {
+            say(&format!("the start screen is still up {since} ms after its transition started; press as usual."));
+            PHASE.store(DONE, Ordering::Release);
         }
-        DELIVERED => {
-            let since = now.wrapping_sub(DELIVERED_AT.load(Ordering::Acquire));
-            let tries = TRIES.load(Ordering::Acquire);
-            if !on_screen {
-                say(&format!(
-                    "SKIPPED: the start screen is gone {since} ms after the first PLAYER ({tries} handed over); pending controllers now {:?}.",
-                    assign::pending(base)
-                ));
-                PHASE.store(DONE, Ordering::Release);
-                return;
-            }
-            if since > GONE_WITHIN_MS {
-                say(&format!("the start screen is still up {since} ms after PLAYER ({tries} handed over); press as usual."));
-                PHASE.store(DONE, Ordering::Release);
-                return;
-            }
-            let Some((screen, state)) = ui::screen_with(base, base + player::HANDLER) else { return };
-            let transition = boot_flow::read::<u32>(screen + TRANSITION).unwrap_or(0);
-            if transition != 0 || state != ui::RUNNING {
-                if !TAKEN_LOGGED.swap(true, Ordering::AcqRel) {
-                    say(&format!(
-                        "the start screen took PLAYER {since} ms after the first one ({tries} handed over; transition {transition:#010x}, app state {state})."
-                    ));
-                }
-                return;
-            }
-            if now.wrapping_sub(LAST_TRY.load(Ordering::Acquire)) >= RETRY_EVERY_MS {
-                LAST_TRY.store(now, Ordering::Release);
-                TRIES.store(tries + 1, Ordering::Release);
-                // SAFETY: as for the first one: the checked handler, the screen's object, the main thread.
-                unsafe { player::deliver(base, screen) };
-            }
-        }
-        _ => {}
+        return;
     }
+    if !on_screen {
+        if current.is_none() && BOOT_SEEN.load(Ordering::Acquire) {
+            say("boot_flow ended without the ACCOUNT PICKER / PLAYER screen; nothing done.");
+            PHASE.store(DONE, Ordering::Release);
+        }
+        SEEN_AT.store(0, Ordering::Release);
+        return;
+    }
+    let seen = match SEEN_AT.load(Ordering::Acquire) {
+        0 => {
+            SEEN_AT.store(now, Ordering::Release);
+            now
+        }
+        t => t,
+    };
+    let Some(screen) = ui::screen_with(base, base + transition::HANDLER) else {
+        if now.saturating_sub(seen) > REPORT_AFTER_MS && !NOT_FOUND_LOGGED.swap(true, Ordering::AcqRel) {
+            say("the start screen is up but its object was not found; still looking.");
+        }
+        return;
+    };
+    if screen.state != ui::RUNNING || !transition::accepting(screen.layer) {
+        return;
+    }
+    // SAFETY: checked at install (`transition::matches`); the start screen's
+    // layer and app, the layer accepting; the main thread, before the update.
+    if !unsafe { transition::start(base, screen.layer, screen.app) } {
+        say("the start screen's app has no transition into the game; nothing done.");
+        PHASE.store(DONE, Ordering::Release);
+        return;
+    }
+    say(&format!(
+        "the start screen's transition into the game started {} ms after it came up, on the first frame its layer takes it.",
+        now.saturating_sub(seen)
+    ));
+    DELIVERED_AT.store(now, Ordering::Release);
+    PHASE.store(DELIVERED, Ordering::Release);
+    ASSIGN.store(PENDING, Ordering::Release);
+}
+
+fn controller_step(base: usize, now: u64) {
+    let since = now.saturating_sub(DELIVERED_AT.load(Ordering::Acquire));
+    if assign::pending(base).unwrap_or(0) == 0 {
+        if since > ASSIGN_WITHIN_MS {
+            say(&format!("no controller was pending within {} s of the transition; left to the game.", ASSIGN_WITHIN_MS / 1000));
+            ASSIGN.store(FINISHED, Ordering::Release);
+        }
+        return;
+    }
+    // SAFETY: checked at install (`assign::matches`); the main thread.
+    let outcome = unsafe { assign::run(base) };
+    say(&format!(
+        "player 1's controller {} {since} ms after the transition started; pending now {:?}.",
+        match outcome {
+            assign::Outcome::Assigned => "assigned",
+            assign::Outcome::NothingPending => "not assigned (nothing pending)",
+            assign::Outcome::NotValid => "not assigned (its entry is not valid; left to the game)",
+        },
+        assign::pending(base)
+    ));
+    ASSIGN.store(FINISHED, Ordering::Release);
 }
 
 #[cfg(test)]

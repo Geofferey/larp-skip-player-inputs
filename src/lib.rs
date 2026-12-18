@@ -15,8 +15,8 @@ mod boot_flow;
 mod image;
 mod log;
 mod notify;
-mod player;
 mod skip;
+mod transition;
 mod ui;
 
 /// Runs when the runner loads this DLL, before the title is mapped.

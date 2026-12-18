@@ -29,19 +29,20 @@ game's code it uses before it changes anything; on any other build it does nothi
 
 ## What it does
 
-No input is sent or made up. The mod hooks the main loop's once-a-frame call of the game update and, on the game's
-main thread:
+No input is sent or made up, and no event is created: the mod does what the game does after a press. It hooks the
+main loop's once-a-frame call of the game update and, on the game's main thread:
 
-1. Waits until the start screen (the `boot_flow` state `0x45116851`) is up and its UI app is running (or, if that
-   state cannot be read, until it has been up for 300 ms).
-2. Hands the screen its own **PLAYER** event through the screen's event handler, as a press does. The screen sets
-   its transition into the game. A screen that has only just started running can drop the event, so until the
-   transition is set the mod hands it over again every 50 ms (it usually takes the third, about 140 ms in).
-3. Gives player 1 the controller the game is waiting on. Until a button is held, the game keeps the pad pending; with
-   nothing pressed it would later show "Controller Disconnected". The mod takes the pending pad and assigns it to
-   player 1 with the game's own functions, the same ones a press leads to.
+1. While the start screen (the `boot_flow` state `0x45116851`) is up, asks the screen's UI layer the same question its
+   "start a transition" step asks: is the screen's own opening transition (its fade-in) finished? A press before that
+   is dropped by the game too.
+2. On the first frame the answer is yes, starts the screen's transition into the game once, with the same call and
+   the same entry from the screen's transition table that the layer uses after a PLAYER press.
+3. Gives player 1 the controller the game is waiting on, once, on the first frame one is pending. Until a button is
+   held the game keeps the pad pending; with nothing pressed it would later show "Controller Disconnected". The mod
+   assigns the pending pad to player 1 with the game's own functions, the same ones a press leads to.
 
-Then it stops; from then on the hook only forwards.
+There are no timers or retries; each step happens on the first frame the game would accept it. Then the mod stops,
+and from then on the hook only forwards.
 
 ## Log
 
@@ -49,9 +50,9 @@ Each run writes `larp-skip-player-inputs.log` beside the DLL, for example:
 
 ```
 larp-skip-player-inputs 1.0.1
-[   10.69s] PLAYER handed to the start screen 0 ms after it was up (its app running); player 1's controller: assigned.
-[   10.81s] the start screen took PLAYER 141 ms after the first one (3 handed over; transition 0x3ccaf19b, app state 2).
-[   10.95s] SKIPPED: the start screen is gone 293 ms after the first PLAYER (3 handed over); pending controllers now Some(0).
+[   10.98s] the start screen's transition into the game started 156 ms after it came up, on the first frame its layer takes it.
+[   10.98s] player 1's controller assigned 0 ms after the transition started; pending now Some(0).
+[   11.17s] SKIPPED: the start screen is gone 234 ms after its transition started.
 ```
 
 ## Build
