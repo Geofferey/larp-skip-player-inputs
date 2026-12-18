@@ -1,6 +1,6 @@
 //! Messages: fixed ones to the debugger and stderr (safe under the loader
-//! lock), and the watcher's lines also to `larp-skip-player-account.log` next
-//! to this DLL, so a run can be sent back as one file.
+//! lock), and the skip's lines also to `larp-skip-player-account.log` next to
+//! this DLL, made new for each run.
 
 use core::ffi::c_void;
 use core::ptr;
@@ -22,26 +22,31 @@ const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 const FROM_ADDRESS: u32 = 0x4;
 const UNCHANGED_REFCOUNT: u32 = 0x2;
 
+fn to_stderr(text: &[u8]) {
+    // SAFETY: the handle is checked before use.
+    unsafe {
+        let handle = GetStdHandle(STD_ERROR_HANDLE);
+        if !handle.is_null() && handle as isize != -1 {
+            let mut written = 0u32;
+            WriteFile(handle, text.as_ptr(), text.len() as u32, &mut written, ptr::null_mut());
+        }
+    }
+}
+
 /// One fixed message, without allocating (this can run under the loader lock).
 pub fn say(message: &'static str) {
     let mut text = [0u8; 160];
     let len = message.len().min(text.len() - 1);
     text[..len].copy_from_slice(&message.as_bytes()[..len]);
-    // SAFETY: `text` is NUL-terminated; the handle is checked before use.
-    unsafe {
-        OutputDebugStringA(text.as_ptr());
-        let handle = GetStdHandle(STD_ERROR_HANDLE);
-        if !handle.is_null() && handle as isize != -1 {
-            let mut written = 0u32;
-            WriteFile(handle, message.as_ptr(), message.len() as u32, &mut written, ptr::null_mut());
-            WriteFile(handle, b"\n".as_ptr(), 1, &mut written, ptr::null_mut());
-        }
-    }
+    // SAFETY: `text` is NUL-terminated.
+    unsafe { OutputDebugStringA(text.as_ptr()) };
+    to_stderr(message.as_bytes());
+    to_stderr(b"\n");
 }
 
 static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
-/// The log file beside this DLL (`mods\larp-skip-player-account.log`), made new for each run.
+/// The log file beside this DLL (`mods\larp-skip-player-account.log`).
 fn open() -> Option<std::fs::File> {
     let mut module: Handle = ptr::null_mut();
     let mut buffer = [0u16; 1024];
@@ -53,31 +58,12 @@ fn open() -> Option<std::fs::File> {
         GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) as usize
     };
     let dll = std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
-    std::fs::File::create(dll.with_file_name("larp-skip-player-account.log")).ok()
+    let mut file = std::fs::File::create(dll.with_file_name("larp-skip-player-account.log")).ok()?;
+    let _ = writeln!(file, "larp-skip-player-account {}", env!("CARGO_PKG_VERSION"));
+    Some(file)
 }
 
-/// The folder this DLL is in.
-fn own_folder() -> Option<std::path::PathBuf> {
-    let mut module: Handle = ptr::null_mut();
-    let mut buffer = [0u16; 1024];
-    // SAFETY: an address inside this DLL, and a local buffer of its length.
-    let len = unsafe {
-        if GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, own_folder as *const u16, &mut module) == 0 {
-            return None;
-        }
-        GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) as usize
-    };
-    std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..len])).parent().map(|p| p.to_path_buf())
-}
-
-/// Writes `bytes` to the file `name` beside this DLL; returns its path.
-pub fn write_beside(name: &str, bytes: &[u8]) -> Result<String, String> {
-    let path = own_folder().ok_or("this DLL's folder is not known")?.join(name);
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    Ok(path.display().to_string())
-}
-
-/// A line to the log file, the debugger and stderr. Only from the watcher thread.
+/// A line to the log file, the debugger and stderr (not under the loader lock).
 pub fn line(text: &str) {
     let full = format!("{text}\n");
     if let Ok(mut file) = FILE.lock() {
@@ -91,13 +77,7 @@ pub fn line(text: &str) {
     }
     let mut z = full.clone().into_bytes();
     z.push(0);
-    // SAFETY: NUL-terminated; the handle is checked before use.
-    unsafe {
-        OutputDebugStringA(z.as_ptr());
-        let handle = GetStdHandle(STD_ERROR_HANDLE);
-        if !handle.is_null() && handle as isize != -1 {
-            let mut written = 0u32;
-            WriteFile(handle, full.as_ptr(), full.len() as u32, &mut written, ptr::null_mut());
-        }
-    }
+    // SAFETY: NUL-terminated.
+    unsafe { OutputDebugStringA(z.as_ptr()) };
+    to_stderr(full.as_bytes());
 }

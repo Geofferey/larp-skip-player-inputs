@@ -3,9 +3,9 @@
 //! The UI app manager (`fwuiAppManager`, a pointer at [`APP_MANAGER`]) keeps a
 //! sorted table of `{ u32 app_hash, _, *app }` entries at +0x20, their count at
 //! +0x28 (found by ReVIctory, `boot_screen.rs`). An app's vtable slot 0x28
-//! returns its state machine, whose +8 is a stack: `count` at +4, an array of
-//! state objects at +8, the current one last. A state's hash is at +8; on the
-//! ACCOUNT PICKER / PLAYER screen it is [`INITIAL_INTERACTION`].
+//! returns its state machine's owner, whose +8 is a stack: `count` at +4, an
+//! array of state objects at +8, the current one last. A state's hash is at
+//! +8; on the ACCOUNT PICKER / PLAYER screen it is [`INITIAL_INTERACTION`].
 //!
 //! Everything here only reads, and checks each address before it does.
 
@@ -16,31 +16,6 @@ pub const APP_MANAGER: usize = 0x09e2_4e10;
 pub const BOOT_FLOW: u32 = 0xbaab_6434;
 /// The ACCOUNT PICKER / PLAYER screen's state.
 pub const INITIAL_INTERACTION: u32 = 0x4511_6851;
-
-/// One state on the stack.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct State {
-    pub object: usize,
-    pub vtable: usize,
-    pub hash: u32,
-}
-
-/// The stack as read, current state last.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct Stack {
-    /// What the app's getter returns: its +8 is the machine; the game's pop takes it.
-    pub owner: usize,
-    pub machine: usize,
-    /// The array of state pointers (`machine + 8` holds it).
-    pub array: usize,
-    pub states: Vec<State>,
-}
-
-impl Stack {
-    pub fn top(&self) -> Option<State> {
-        self.states.last().copied()
-    }
-}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -77,16 +52,25 @@ pub fn readable(address: usize, len: usize) -> bool {
         && address.saturating_add(len) <= info.base.saturating_add(info.region_size)
 }
 
-fn read<T: Copy>(address: usize) -> Option<T> {
+/// A value at `address`, if it is readable.
+pub fn read<T: Copy>(address: usize) -> Option<T> {
     // SAFETY: checked readable for the whole value just before.
     readable(address, size_of::<T>()).then(|| unsafe { (address as *const T).read_unaligned() })
 }
 
-/// The `boot_flow` stack, or None while the app does not exist (before boot, after it).
+/// Whether `code` is at `address`.
+pub fn code_is(address: usize, code: &[u8]) -> bool {
+    readable(address, code.len())
+        // SAFETY: checked readable just before.
+        && unsafe { core::slice::from_raw_parts(address as *const u8, code.len()) } == code
+}
+
+/// The hash of `boot_flow`'s current state (None: no state, or no boot_flow
+/// app: before boot and after it).
 ///
 /// # Safety
 /// `base` is the mapped title image ([`crate::image::matches_title`]).
-pub unsafe fn sample(base: usize, image_size: usize) -> Option<Stack> {
+pub unsafe fn current(base: usize, image_size: usize) -> Option<Option<u32>> {
     let in_image = |a: usize| a >= base && a < base + image_size;
     let manager: usize = read(base + APP_MANAGER)?;
     let entries: usize = read(manager + 0x20)?;
@@ -98,8 +82,7 @@ pub unsafe fn sample(base: usize, image_size: usize) -> Option<Stack> {
         let entry = entries + i * 16;
         (read::<u32>(entry)? == BOOT_FLOW).then(|| read::<usize>(entry + 8)).flatten()
     })?;
-    let vtable: usize = read(app)?;
-    let getter: usize = read(vtable + 0x28)?;
+    let getter: usize = read(read::<usize>(app)? + 0x28)?;
     if !in_image(getter) {
         return None; // not the title's code: do not call it
     }
@@ -108,15 +91,12 @@ pub unsafe fn sample(base: usize, image_size: usize) -> Option<Stack> {
     let owner = unsafe { getter(app) };
     let machine: usize = read(owner + 8)?;
     let depth: u32 = read(machine + 4)?;
-    let array: usize = read(machine + 8)?;
-    if depth > 64 || (depth > 0 && !readable(array, depth as usize * 8)) {
+    if depth == 0 {
+        return Some(None);
+    }
+    if depth > 64 {
         return None;
     }
-    let states = (0..depth as usize)
-        .filter_map(|i| {
-            let object: usize = read(array + i * 8)?;
-            Some(State { object, vtable: read(object)?, hash: read(object + 8)? })
-        })
-        .collect();
-    Some(Stack { owner, machine, array, states })
+    let top: usize = read(read::<usize>(machine + 8)? + (depth as usize - 1) * 8)?;
+    Some(read::<u32>(top + 8))
 }

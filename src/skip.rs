@@ -1,51 +1,52 @@
-//! Step 2: leave the ACCOUNT PICKER / PLAYER screen as PLAYER does.
+//! The skip, on the title's main thread.
 //!
-//! What PLAYER does (caught by the step 1 watch): the screen's state asks its
-//! state machine to remove it, and the machine's pop (`+0x22fec20(owner,
-//! state)`) takes it off the stack, cleans it up and activates the state
-//! under it; boot_flow then finishes and the game goes on. The pop does
-//! nothing unless the state is the current one.
-//!
-//! The pop must run on the title's main thread, where the UI runs. The main
-//! loop's call of the game update (`+0x11f744: call +0x2257700`, once a
-//! frame) is redirected through a trampoline that saves the call's argument
+//! The main loop's call of the game update (`+0x11f744: call +0x2257700`, once
+//! a frame) is redirected through a trampoline that saves the call's argument
 //! registers, runs [`frame`], restores them and goes on to the update. About
-//! every 16 ms it checks whether the screen is current, and once it has been
-//! for [`SETTLE_MS`], it pops it, once. Then the trampoline only forwards.
+//! every 16 ms, until it is done, [`frame`] reads `boot_flow`'s current state:
+//!
+//! 1. Once the ACCOUNT PICKER / PLAYER screen has been current for
+//!    [`SETTLE_MS`], it finds the screen's object, hands it PLAYER
+//!    ([`crate::player`]) and gives player 1 the pending controller
+//!    ([`crate::assign`]), as a real press does.
+//! 2. It logs when the screen is gone, and stops.
+//!
+//! If `boot_flow` ends without the screen, it stops without doing anything.
+//! After that the trampoline only forwards (one atomic load a frame).
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::boot_flow::{self, INITIAL_INTERACTION};
-use crate::image;
+use crate::{assign, image, log, player, ui};
 
 /// The main loop's call of the game update, once a frame.
-pub const FRAME_CALL_SITE: usize = 0x0011_f744;
-pub const GAME_UPDATE: usize = 0x0225_7700;
-pub const GAME_UPDATE_CODE: [u8; 16] =
+const FRAME_CALL_SITE: usize = 0x0011_f744;
+const GAME_UPDATE: usize = 0x0225_7700;
+const GAME_UPDATE_CODE: [u8; 16] =
     [0x56, 0x48, 0x83, 0xEC, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20, 0x80, 0x3D, 0xC3, 0xC7, 0x1F];
-/// The state machine's pop: `(owner, state)`.
-pub const POP_STATE: usize = 0x022f_ec20;
-pub const POP_STATE_CODE: [u8; 16] =
-    [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x59, 0x08, 0x8B, 0x43, 0x04, 0x85, 0xC0];
 
-/// How long the screen is left current before it is popped, so it has entered fully.
+/// How long the screen is current before PLAYER, so it has entered fully.
 const SETTLE_MS: u64 = 300;
-/// How often the hook looks (it runs many times a frame).
+/// How often the flow looks.
 const LOOK_EVERY_MS: u64 = 16;
-
-type Pop = unsafe extern "system" fn(usize, usize) -> usize;
+/// How long after PLAYER the screen may still be current before giving up.
+const GONE_WITHIN_MS: u64 = 3000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
-/// Set once the screen has been popped, or once it can no longer appear.
-pub static DONE: AtomicBool = AtomicBool::new(false);
-/// Whether the per-frame hook also pops the screen state (`LARP_SKIP_PLAYER_ACCOUNT=pop`).
-pub static POP_ENABLED: AtomicBool = AtomicBool::new(false);
-/// What happened, for the watcher to log: 0 nothing yet, 1 popped, 2 pop refused.
-pub static OUTCOME: AtomicUsize = AtomicUsize::new(0);
+static STARTED_AT: AtomicU64 = AtomicU64::new(0);
+
+const WAITING: u8 = 0;
+const DELIVERED: u8 = 1;
+const DONE: u8 = 2;
+static PHASE: AtomicU8 = AtomicU8::new(WAITING);
 static LAST_LOOK: AtomicU64 = AtomicU64::new(0);
+/// When the screen became current (0: not current).
 static SEEN_AT: AtomicU64 = AtomicU64::new(0);
+static DELIVERED_AT: AtomicU64 = AtomicU64::new(0);
+static BOOT_SEEN: AtomicBool = AtomicBool::new(false);
+static NOT_FOUND_LOGGED: AtomicBool = AtomicBool::new(false);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -59,6 +60,17 @@ unsafe extern "system" {
 const PAGE_READWRITE: u32 = 0x04;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+fn now() -> u64 {
+    // SAFETY: a plain clock read.
+    unsafe { GetTickCount64() }
+}
+
+/// A log line stamped with the seconds since the title was found.
+fn say(text: &str) {
+    let t = now().saturating_sub(STARTED_AT.load(Ordering::Acquire)) as f64 / 1000.0;
+    log::line(&format!("[{t:8.2}s] {text}"));
+}
 
 /// Whether `code` (5 bytes at `site`) is `call target`.
 fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
@@ -112,20 +124,27 @@ fn alloc_near(near: usize) -> Option<usize> {
     None
 }
 
-/// Installs the hook. Every byte is checked first; nothing is written unless
-/// all of them are as expected.
+/// Installs the hook. Every byte the skip uses is checked first; nothing is
+/// written unless all of them are as expected.
 ///
 /// # Safety
 /// `base` is the mapped title image, before its main loop runs.
 pub unsafe fn install(base: usize) -> Result<(), &'static str> {
+    STARTED_AT.store(now(), Ordering::Release);
     // SAFETY: the caller's mapped image.
     let size = unsafe { image::size_of_image(base) }.ok_or("no image")?;
-    let code = |rva: usize| unsafe { core::slice::from_raw_parts((base + rva) as *const u8, 16) };
     let site = base + FRAME_CALL_SITE;
-    if code(GAME_UPDATE) != GAME_UPDATE_CODE || code(POP_STATE) != POP_STATE_CODE {
-        return Err("the game update or the pop is not the expected code");
+    if !boot_flow::code_is(base + GAME_UPDATE, &GAME_UPDATE_CODE) {
+        return Err("the game update is not the expected code");
     }
-    if !is_call_to(code(FRAME_CALL_SITE), site, base + GAME_UPDATE) {
+    if !player::matches(base) {
+        return Err("the start screen's handler is not the expected code");
+    }
+    if !assign::matches(base) {
+        return Err("the controller assignment is not the expected code");
+    }
+    // SAFETY: the caller's mapped image; 5 bytes of its code.
+    if !is_call_to(unsafe { core::slice::from_raw_parts(site as *const u8, 5) }, site, base + GAME_UPDATE) {
         return Err("the main loop does not call the game update where expected");
     }
     BASE.store(base, Ordering::Release);
@@ -151,65 +170,83 @@ pub unsafe fn install(base: usize) -> Result<(), &'static str> {
         VirtualProtect(site as *const _, 5, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), site as *const _, 5);
     }
-    INSTALLED.store(true, Ordering::Release);
     Ok(())
 }
 
-/// Whether the per-frame trampoline is in place.
-pub fn installed() -> bool {
-    INSTALLED.load(Ordering::Acquire)
-}
-
-static INSTALLED: AtomicBool = AtomicBool::new(false);
-
-/// How many frames the hook ran (for the log).
-pub static CALLS: AtomicU64 = AtomicU64::new(0);
-
-/// Once a frame on the main thread, before the game update: maybe leave the screen.
+/// Once a frame on the main thread, before the game update.
 unsafe extern "system" fn frame() {
-    crate::player::on_frame();
-    crate::assign::on_frame();
-    if POP_ENABLED.load(Ordering::Acquire) && !DONE.load(Ordering::Acquire) {
-        CALLS.fetch_add(1, Ordering::Relaxed);
-        look();
+    if PHASE.load(Ordering::Acquire) == DONE {
+        return;
     }
-}
-
-fn look() {
-    // SAFETY: a plain clock read.
-    let now = unsafe { GetTickCount64() };
+    let now = now();
     let last = LAST_LOOK.load(Ordering::Relaxed);
-    if now.wrapping_sub(last) < LOOK_EVERY_MS
-        || LAST_LOOK.compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed).is_err()
-    {
-        return; // looked very recently, or another caller is looking now
+    if now.wrapping_sub(last) < LOOK_EVERY_MS {
+        return;
     }
+    LAST_LOOK.store(now, Ordering::Relaxed);
     let (base, size) = (BASE.load(Ordering::Acquire), SIZE.load(Ordering::Acquire));
-    // SAFETY: the title image the hook was installed in.
-    let Some(stack) = (unsafe { boot_flow::sample(base, size) }) else { return };
-    let Some(top) = stack.top() else { return };
-    if top.hash != INITIAL_INTERACTION {
-        SEEN_AT.store(0, Ordering::Release);
-        return;
+    // SAFETY: the title image the hook was installed in, on its main thread.
+    let current = unsafe { boot_flow::current(base, size) };
+    let on_screen = current == Some(Some(INITIAL_INTERACTION));
+    if current.is_some() {
+        BOOT_SEEN.store(true, Ordering::Release);
     }
-    let seen = SEEN_AT.load(Ordering::Acquire);
-    if seen == 0 {
-        SEEN_AT.store(now, Ordering::Release);
-        return;
+
+    match PHASE.load(Ordering::Acquire) {
+        WAITING => {
+            if current.is_none() && BOOT_SEEN.load(Ordering::Acquire) {
+                say("boot_flow ended without the ACCOUNT PICKER / PLAYER screen; nothing done.");
+                PHASE.store(DONE, Ordering::Release);
+                return;
+            }
+            if !on_screen {
+                SEEN_AT.store(0, Ordering::Release);
+                return;
+            }
+            let seen = SEEN_AT.load(Ordering::Acquire);
+            if seen == 0 {
+                SEEN_AT.store(now, Ordering::Release);
+                return;
+            }
+            if now.wrapping_sub(seen) < SETTLE_MS {
+                return;
+            }
+            let Some(screen) = ui::object_with(base, base + player::HANDLER) else {
+                if now.wrapping_sub(seen) > GONE_WITHIN_MS && !NOT_FOUND_LOGGED.swap(true, Ordering::AcqRel) {
+                    say("the start screen is up but its object was not found; still looking.");
+                }
+                return;
+            };
+            // SAFETY: checked at install (`player::matches`, `assign::matches`);
+            // the screen's object, found by its class's handler; the main thread.
+            unsafe { player::deliver(base, screen) };
+            let outcome = unsafe { assign::run(base) };
+            say(&format!(
+                "PLAYER handed to the start screen; player 1's controller: {}.",
+                match outcome {
+                    assign::Outcome::Assigned => "assigned",
+                    assign::Outcome::NothingPending => "nothing was pending",
+                    assign::Outcome::NotValid => "the pending entry was not valid; left to the game",
+                }
+            ));
+            DELIVERED_AT.store(now, Ordering::Release);
+            PHASE.store(DELIVERED, Ordering::Release);
+        }
+        DELIVERED => {
+            let since = now.wrapping_sub(DELIVERED_AT.load(Ordering::Acquire));
+            if !on_screen {
+                say(&format!(
+                    "SKIPPED: the start screen is gone {since} ms after PLAYER; pending controllers now {:?}.",
+                    assign::pending(base)
+                ));
+                PHASE.store(DONE, Ordering::Release);
+            } else if since > GONE_WITHIN_MS {
+                say("the start screen is still up after PLAYER; press as usual.");
+                PHASE.store(DONE, Ordering::Release);
+            }
+        }
+        _ => {}
     }
-    if now.wrapping_sub(seen) < SETTLE_MS {
-        return;
-    }
-    DONE.store(true, Ordering::Release);
-    let pop: Pop = unsafe { core::mem::transmute(base + POP_STATE) };
-    // SAFETY: the title's own pop, on its UI thread, with the machine's owner
-    // and its current state, as the screen's own "remove me" event calls it.
-    unsafe { pop(stack.owner, top.object) };
-    // SAFETY: sampled again on the same thread right after.
-    let left = unsafe { boot_flow::sample(base, size) }
-        .and_then(|s| s.top())
-        .is_none_or(|t| t.object != top.object);
-    OUTCOME.store(if left { 1 } else { 2 }, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -228,7 +265,10 @@ mod tests {
 
     #[test]
     fn the_trampoline_runs_the_hook_and_keeps_the_arguments() {
-        let code = trampoline(test_hook as extern "system" fn() as usize, target as extern "system" fn(u64, u64, u64, f64) -> u64 as usize);
+        let code = trampoline(
+            test_hook as extern "system" fn() as usize,
+            target as extern "system" fn(u64, u64, u64, f64) -> u64 as usize,
+        );
         // SAFETY: a private executable test page holding the trampoline.
         let f: extern "system" fn(u64, u64, u64, f64) -> u64 = unsafe {
             let page = VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, PAGE_EXECUTE_READWRITE);

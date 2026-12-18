@@ -1,11 +1,11 @@
-//! The load-time entry: watch for the title image and hand it to [`crate::watch`].
+//! The load-time entry: watch for the title image and install the skip on it.
 //! Adapted from SavageCore/larp-exit-game (GPL-3.0-or-later).
 
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{image, log, skip, watch};
+use crate::{image, log, skip};
 
 type Handle = *mut c_void;
 
@@ -47,24 +47,8 @@ const NTDLL: [u16; 10] = wide("ntdll.dll");
 const REGISTER_NAME: &[u8] = b"LdrRegisterDllNotification\0";
 const SWITCH: [u16; 26] = wide("LARP_SKIP_PLAYER_ACCOUNT");
 
-/// Once the title is found, the mod starts once.
+/// Once the title is found, the skip is installed once.
 static STARTED: AtomicBool = AtomicBool::new(false);
-/// `LARP_SKIP_PLAYER_ACCOUNT=pop`: install the pop-only skip (it leaves the
-/// screen's state but not the screen: research).
-static POP: AtomicBool = AtomicBool::new(false);
-/// `LARP_SKIP_PLAYER_ACCOUNT=watch`: the step 1 diagnostic, nothing changed.
-static WATCH: AtomicBool = AtomicBool::new(false);
-/// `LARP_SKIP_PLAYER_ACCOUNT=jmp`: the branch patch of 0.3.1 (it did not skip the screen).
-static JMP: AtomicBool = AtomicBool::new(false);
-/// `LARP_SKIP_PLAYER_ACCOUNT=diff`: the .data comparison.
-static DIFF: AtomicBool = AtomicBool::new(false);
-
-fn value_is(name: &str) -> bool {
-    match name {
-        "diff" => DIFF.load(Ordering::Acquire),
-        _ => false,
-    }
-}
 
 /// `LdrRegisterDllNotification` is exported by ntdll but absent from the SDK's
 /// import library, so it is resolved by name.
@@ -85,11 +69,6 @@ pub fn wanted(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
 }
 
-/// `LARP_SKIP_PLAYER_ACCOUNT=pop` (any case): the pop-only skip.
-pub fn pop_mode(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("pop"))
-}
-
 fn switch_value() -> Option<String> {
     let mut buffer = [0u16; 64];
     // SAFETY: a NUL-terminated name and a local buffer of its length.
@@ -104,23 +83,18 @@ fn switch_value() -> Option<String> {
 /// # Safety
 /// Called by the C runtime during DLL initialization, under the loader lock.
 pub unsafe extern "C" fn init() {
-    let value = switch_value();
-    if !wanted(value.as_deref()) {
+    if !wanted(switch_value().as_deref()) {
         log::say("Skip Player Account: off (LARP_SKIP_PLAYER_ACCOUNT=0).");
         return;
     }
-    POP.store(pop_mode(value.as_deref()), Ordering::Release);
-    WATCH.store(value.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("watch")), Ordering::Release);
-    JMP.store(value.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("jmp")), Ordering::Release);
-    DIFF.store(value.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("diff")), Ordering::Release);
     let Some(register) = register_function() else {
-        log::say("Skip Player Account: loader notifications unavailable; nothing watched.");
+        log::say("Skip Player Account: loader notifications unavailable; nothing done.");
         return;
     };
     let mut cookie = ptr::null_mut();
     // SAFETY: registration is process-wide and the callback is 'static.
     if unsafe { register(0, Some(notification), ptr::null_mut(), &mut cookie) } < 0 {
-        log::say("Skip Player Account: loader notifications unavailable; nothing watched.");
+        log::say("Skip Player Account: loader notifications unavailable; nothing done.");
         return;
     }
     // A host that loads mods after the title is already mapped: check now.
@@ -148,52 +122,12 @@ fn start(base: usize) {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    // This test build compares the title's globals around the press; `jmp`
-    // runs 0.4.2's close-branch jmp with the screen state's pop.
-    // This test build watches the writers of the globals the diff found;
-    // `LARP_SKIP_PLAYER_ACCOUNT=diff` runs the .data comparison again.
-    if value_is("diff") {
-        log::say("Skip Player Account: diagnostic run (which globals change at the press).");
-        watch::start(base, watch::Mode::Diff);
-        return;
-    }
-    if !WATCH.load(Ordering::Acquire) && !POP.load(Ordering::Acquire) && !JMP.load(Ordering::Acquire) {
-        // The per-frame trampoline delivers the PLAYER event on the main thread.
-        // SAFETY: the matched title, mapped and not yet running.
-        match unsafe { skip::install(base) } {
-            Ok(()) => log::say("Skip Player Account: the ACCOUNT PICKER / PLAYER screen will be skipped."),
-            Err(_) => log::say("Skip Player Account: no frame hook; the screen will be skipped without its controller step."),
-        }
-        watch::start(base, watch::Mode::Transition);
-        return;
-    }
-    if JMP.load(Ordering::Acquire) {
-        skip::POP_ENABLED.store(true, Ordering::Release);
-        // SAFETY: the matched title, mapped and not yet running.
-        let _ = unsafe { skip::install(base) };
-        watch::start(base, watch::Mode::Gate);
-        return;
-    }
-    if WATCH.load(Ordering::Acquire) {
-        log::say("Skip Player Account: title found; diagnostic run (nothing in the game is changed).");
-        watch::start(base, watch::Mode::Watch);
-        return;
-    }
-    if !POP.load(Ordering::Acquire) {
-        log::say("Skip Player Account: title found; the ACCOUNT PICKER / PLAYER screen will be jumped past.");
-        watch::start(base, watch::Mode::Gate);
-        return;
-    }
-    skip::POP_ENABLED.store(true, Ordering::Release);
     // SAFETY: the matched title, mapped and not yet running.
     match unsafe { skip::install(base) } {
-        Ok(()) => {
-            log::say("Skip Player Account: the ACCOUNT PICKER / PLAYER screen will be left as PLAYER.");
-            watch::start(base, watch::Mode::Skip);
-        }
+        Ok(()) => log::say("Skip Player Account: the ACCOUNT PICKER / PLAYER screen will be skipped."),
         Err(why) => {
             log::say("Skip Player Account: this title build is not the one supported; nothing changed.");
-            watch::start(base, watch::Mode::Refused(why));
+            log::say(why);
         }
     }
 }
@@ -208,13 +142,5 @@ mod tests {
         assert!(wanted(Some("1")));
         assert!(!wanted(Some("0")));
         assert!(!wanted(Some(" 0 ")));
-    }
-
-    #[test]
-    fn the_pop_skip_is_asked_by_name() {
-        assert!(pop_mode(Some("pop")));
-        assert!(pop_mode(Some(" POP ")));
-        assert!(!pop_mode(None));
-        assert!(!pop_mode(Some("1")));
     }
 }
