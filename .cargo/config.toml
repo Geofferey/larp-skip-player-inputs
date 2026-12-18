@@ -1,0 +1,3 @@
+# A self-contained DLL: no VCRUNTIME140/CRT redistributable needed beside it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

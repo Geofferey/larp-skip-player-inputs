@@ -1,0 +1,17 @@
+[package]
+name = "larp-skip-player-account"
+version = "0.0.1"
+edition = "2024"
+description = "Standalone native mod that skips the ACCOUNT PICKER / PLAYER start screen (step 1: watches it and logs what it finds)"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "larp_skip_player_account"
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+strip = "debuginfo"
