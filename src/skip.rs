@@ -168,6 +168,7 @@ pub static CALLS: AtomicU64 = AtomicU64::new(0);
 /// Once a frame on the main thread, before the game update: maybe leave the screen.
 unsafe extern "system" fn frame() {
     crate::player::on_frame();
+    crate::assign::on_frame();
     if POP_ENABLED.load(Ordering::Acquire) && !DONE.load(Ordering::Acquire) {
         CALLS.fetch_add(1, Ordering::Relaxed);
         look();

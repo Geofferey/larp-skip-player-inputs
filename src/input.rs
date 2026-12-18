@@ -46,6 +46,29 @@ struct XInputState {
 /// Enter, Space, Left/Right Shift.
 const KEYS: [i32; 4] = [0x0D, 0x20, 0xA0, 0xA1];
 
+/// What is held right now, for the log: "key 0x41", "pad 0 buttons 0x1000",
+/// "mouse", or None. Every key and mouse button, every pad, triggers included.
+pub fn held() -> Option<String> {
+    if let Some(get) = get_state() {
+        for user in 0..4 {
+            let mut state = XInputState::default();
+            // SAFETY: a plain query into a local record; an empty slot just fails.
+            if unsafe { get(user, &mut state) } == 0
+                && (state.buttons != 0 || state.left_trigger > 30 || state.right_trigger > 30)
+            {
+                return Some(format!("pad {user} buttons {:#06x}", state.buttons));
+            }
+        }
+    }
+    // 0x01..0x06 mouse buttons, the rest keys (the generic Shift/Ctrl/Alt
+    // codes duplicate the left/right ones, so skip them).
+    (0x01..0xff)
+        .filter(|k| !matches!(k, 0x10 | 0x11 | 0x12))
+        // SAFETY: plain queries.
+        .find(|&k| unsafe { GetAsyncKeyState(k) } < 0)
+        .map(|k| if k <= 0x06 { format!("mouse button {k:#04x}") } else { format!("key {k:#04x}") })
+}
+
 /// Any XInput pad button held, or one of [`KEYS`].
 pub fn any_button_down() -> bool {
     if let Some(get) = get_state() {

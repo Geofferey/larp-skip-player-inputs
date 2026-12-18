@@ -47,6 +47,9 @@ fn player_code_matches(base: usize) -> bool {
 /// was up, 0 after it was dismissed (0.7.2's comparison).
 const CONTROLLER_FLAG: usize = 0x09ab_3584;
 
+/// The "connect a controller" popup's inner class (opened by the hub's
+/// transition 0x6ab4c06d).
+const POPUP_CLASS: usize = 0x062f_2540;
 /// The engaged pad index (u32; +0x5268610 returns it, 0..3 valid).
 const ENGAGED_PAD: usize = 0x06c3_1b50;
 /// The pads table: 4 entries of 0x150 bytes; flags byte at +0x144, bit 1 connected (+0x5229610).
@@ -261,6 +264,22 @@ fn run(base: usize, mode: Mode) {
     let mut dialog_since: Option<Instant> = None;
     let mut dialog_done = false;
     let mut controller_watch_armed: Option<Instant> = None;
+    let mut watched_slots: Vec<usize> = Vec::new();
+    let mut dialog_object = 0usize;
+    let mut popup_watch = 0u8;
+    let mut popup_reported = false;
+    let mut last_flag: Option<u32> = None;
+    let mut flag_armed: Option<Instant> = None;
+    let mut last_held: Option<String> = None;
+    let mut presses_logged = 0u32;
+    let mut assign_logged = false;
+    let mut input_checked = Instant::now();
+    let mut dialog_seen: Option<Instant> = None;
+    let mut dialog_reported = false;
+    let mut heartbeat = Instant::now();
+    let mut last_apps: Option<Vec<(usize, usize, u32, usize)>> = None;
+    let mut known_layers: Vec<usize> = Vec::new();
+    let mut dialog_inners: Vec<usize> = Vec::new();
     let mut event_logged = false;
     let mut fallback_used = false;
     let mut diff: Option<crate::diff::Diff> = None;
@@ -314,17 +333,227 @@ fn run(base: usize, mode: Mode) {
         // Step 2d: the user service's field +0x564 (+0x9ab3584) went 1 -> 0 when
         // the controller dialog was dismissed. Watch every write to it from the
         // start, re-arming each second so threads created later are covered.
-        if matches!(mode, Mode::Transition) && controller_watch_armed.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
-            if controller_watch_armed.is_none() {
+        // Step 2e: after the skip, log every UI app (layer, app, state, object
+        // class) whenever the list changes, and watch the main layer's app list
+        // (count +0xe0, array +0xd8) for the code that adds the dialog.
+        if matches!(mode, Mode::Transition) && skip_done && skip_written.is_none() {
+            let apps: Vec<(usize, usize, u32, usize)> = manager_queues(base)
+                .into_iter()
+                .flat_map(|(_, layer)| layer_apps(layer).into_iter().map(move |(app, state, inner, _)| (layer, app, state, inner)))
+                .map(|(layer, app, state, inner)| (layer, app, state, read_usize(inner).unwrap_or(0)))
+                .collect();
+            if last_apps.as_ref() != Some(&apps) {
+                log::line(&format!("[{:8.2}s] UI apps: {}", started.elapsed().as_secs_f32(), apps.len()));
+                for &(layer, app, state, vtable) in &apps {
+                    let known = last_apps.as_ref().is_some_and(|l| l.iter().any(|a| a.1 == app));
+                    log::line(&format!(
+                        "      {} layer {layer:#x} app {app:#x} state {state} class {}",
+                        if known { " " } else { "+" },
+                        rva(base, size, vtable)
+                    ));
+                }
+                last_apps = Some(apps);
+            }
+            // Step 2f: the dialog is its own UI manager. Watch the managers'
+            // count (who opens it), and once a new manager appears, its apps'
+            // transition ids (what the dismissing press sets).
+            let layers: Vec<usize> = manager_queues(base).into_iter().map(|(_, l)| l).collect();
+            for &l in &layers {
+                if !known_layers.contains(&l) {
+                    known_layers.push(l);
+                    if known_layers.len() > 1 {
+                        dialog_inners = layer_apps(l).into_iter().map(|a| a.2).collect();
+                        log::line(&format!(
+                            "[{:8.2}s] new UI manager layer {l:#x}: watching its {} app(s)' transition ids.",
+                            started.elapsed().as_secs_f32(),
+                            dialog_inners.len()
+                        ));
+                        controller_watch_armed = None; // re-arm with the new apps
+                    }
+                }
+            }
+            for &(_, l) in manager_queues(base).iter() {
+                for (app, _, inner, id) in layer_apps(l) {
+                    if id != 0 && seen_ids.insert((inner, id)) {
+                        log::line(&format!(
+                            "[{:8.2}s] TRANSITION ID: layer {l:#x} app {app:#x} (class {}) +0x18 = {id:#010x}",
+                            started.elapsed().as_secs_f32(),
+                            rva(base, size, read_usize(inner).unwrap_or(0))
+                        ));
+                    }
+                }
+            }
+            // Step 2g: the managers' array has empty slots (its count is a fixed
+            // capacity); a new manager such as the dialog is a pointer written
+            // into one. Watch the first four empty slots for who registers it.
+            // Step 3: the "connect a controller" screen gets its own press
+            // (0.8.0), like the start screen got PLAYER.
+            // 0.8.1: that action opens the popup (+0x62f2540) rather than closing
+            // it. Watch instead: the hub's transition id (who opens the popup),
+            // then the popup's app state and id (what any key does to close it).
+            // 0.8.4: the hub and popup above close by themselves; the real
+            // "Controller Disconnected" dialog is elsewhere. The user service's
+            // +0x564 went 1 -> 0 when it was dismissed: log it and catch its writers.
+            {
+                // Every press, timed by the mod (read only; nothing is sent).
+                let now_held = if input_checked.elapsed() >= Duration::from_millis(10) {
+                    input_checked = Instant::now();
+                    crate::input::held()
+                } else {
+                    last_held.clone()
+                };
+                if now_held.is_some() && last_held.is_none() && presses_logged < 50 {
+                    presses_logged += 1;
+                    log::line(&format!(
+                        "[{:8.2}s] PRESS: {} (user service +0x564 is {:?})",
+                        started.elapsed().as_secs_f32(),
+                        now_held.as_deref().unwrap_or(""),
+                        read_usize(base + CONTROLLER_FLAG).map(|v| v as u32)
+                    ));
+                }
+                last_held = now_held;
+                let flag = read_usize(base + CONTROLLER_FLAG).map(|v| v as u32);
+                if flag != last_flag {
+                    log::line(&format!(
+                        "[{:8.2}s] user service +0x564 (+{CONTROLLER_FLAG:#x}): {:?} -> {:?}",
+                        started.elapsed().as_secs_f32(),
+                        last_flag,
+                        flag
+                    ));
+                    last_flag = flag;
+                }
+                if flag_armed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+                    let threads = watchpoint::arm(&[(base + CONTROLLER_FLAG, watchpoint::Kind::Write(4))]);
+                    if flag_armed.is_none() {
+                        log::line(&format!(
+                            "[{:8.2}s] watching writes to the user service's +0x564 on {threads} thread(s) (again every 3 s for new threads).",
+                            started.elapsed().as_secs_f32()
+                        ));
+                    }
+                    flag_armed = Some(Instant::now());
+                }
+            }
+            if false && popup_watch < 2 {
+                let with_layer: Vec<_> = manager_queues(base)
+                    .into_iter()
+                    .flat_map(|(_, l)| layer_apps(l).into_iter().map(move |a| (l, a)))
+                    .collect();
+                let all: Vec<_> = with_layer.iter().map(|&(_, a)| a).collect();
+                let hub = all.iter().find(|a| read_usize(a.2) == Some(base + crate::player::DIALOG_CLASS));
+                let hub_layer = with_layer.iter().find(|(_, a)| read_usize(a.2) == Some(base + crate::player::DIALOG_CLASS)).map(|&(l, _)| l);
+                let popup = all.iter().find(|a| read_usize(a.2) == Some(base + POPUP_CLASS));
+                let t = started.elapsed().as_secs_f32();
+                if popup_watch == 0 {
+                    if let (Some(&(app, _, inner, id)), Some(layer)) = (hub, hub_layer) {
+                        // 0.8.3: who adds the popup to the hub's layer (count +0xe0, array +0xd8).
+                        let threads = watchpoint::arm(&[
+                            (layer + 0xe0, watchpoint::Kind::Write(4)),
+                            (layer + 0xd8, watchpoint::Kind::Write(8)),
+                            (inner + 0x18, watchpoint::Kind::Write(4)),
+                        ]);
+                        log::line(&format!(
+                            "[{t:8.2}s] hub app {app:#x} object {inner:#x} (id {id:#010x}) in layer {layer:#x} ({} app(s)): watching the layer's app count and array, and the hub's transition id, on {threads} thread(s).",
+                            layer_apps(layer).len()
+                        ));
+                        popup_watch = 1;
+                    }
+                }
+                if let (Some(&(_, _, hub_inner, _)), Some(&(app, state, inner, id))) = (hub, popup) {
+                    let threads = watchpoint::arm(&[
+                        (hub_inner + 0x18, watchpoint::Kind::Write(4)),
+                        (app + 0x58, watchpoint::Kind::Write(4)),
+                        (inner + 0x18, watchpoint::Kind::Write(4)),
+                    ]);
+                    log::line(&format!(
+                        "[{t:8.2}s] popup app {app:#x} (state {state}) object {inner:#x} (id {id:#010x}): watching its state and id, and the hub's id, on {threads} thread(s)."
+                    ));
+                    popup_watch = 2;
+                    // 0.8.2: store the close any key stores; the popup's update commits it.
+                    if crate::player::popup_matches(base) && skip::installed() {
+                        crate::player::request_popup_close(base, inner);
+                        log::line(&format!(
+                            "[{t:8.2}s] popup: its close ({:#010x} at +0x70) asked for; +0x70 is {}.",
+                            crate::player::POPUP_CLOSE,
+                            bytes_at(inner + crate::player::POPUP_PENDING, 4)
+                        ));
+                    } else {
+                        log::line(&format!("[{t:8.2}s] popup: its update is not the expected code; left alone."));
+                    }
+                }
+            }
+            if !popup_reported && crate::player::POPUP_STATE.load(Ordering::Acquire) >= 2 {
+                popup_reported = true;
                 log::line(&format!(
-                    "[{:8.2}s] watching writes to the user service's +0x564 (+{CONTROLLER_FLAG:#x}), now {}.",
+                    "[{:8.2}s] popup: {}",
                     started.elapsed().as_secs_f32(),
-                    bytes_at(base + CONTROLLER_FLAG, 4)
+                    if crate::player::POPUP_STATE.load(Ordering::Acquire) == 2 {
+                        "the close was stored on the main thread."
+                    } else {
+                        "something else was already pending; left alone."
+                    }
                 ));
             }
-            watchpoint::arm(&[(base + CONTROLLER_FLAG, watchpoint::Kind::Write(4))]);
-            controller_watch_armed = Some(Instant::now());
+            if false && dialog_object == 0 {
+                let found = manager_queues(base).into_iter().flat_map(|(_, l)| layer_apps(l)).find(|&(_, state, inner, _)| {
+                    state == 2 && read_usize(inner) == Some(base + crate::player::DIALOG_CLASS)
+                });
+                if let Some((app, _, inner, id)) = found {
+                    let first = *dialog_seen.get_or_insert_with(Instant::now);
+                    if first.elapsed() > Duration::from_millis(500) {
+                        dialog_object = inner;
+                        if crate::player::dialog_matches(base) && skip::installed() {
+                            crate::player::request_dialog(base, inner);
+                            log::line(&format!(
+                                "[{:8.2}s] controller dialog: app {app:#x} object {inner:#x} (transition id {id:#010x}); its press ({:#010x}) asked for.",
+                                started.elapsed().as_secs_f32(),
+                                crate::player::DIALOG_ACTION
+                            ));
+                        } else {
+                            log::line(&format!(
+                                "[{:8.2}s] controller dialog: object {inner:#x}, but its handler is not the expected code; left alone.",
+                                started.elapsed().as_secs_f32()
+                            ));
+                        }
+                    }
+                }
+            } else if !dialog_reported && crate::player::DIALOG_STATE.load(Ordering::Acquire) == 2 {
+                dialog_reported = true;
+                log::line(&format!(
+                    "[{:8.2}s] controller dialog: the press was handled; its transition id is now {}.",
+                    started.elapsed().as_secs_f32(),
+                    bytes_at(dialog_object + 0x18, 4)
+                ));
+            }
+            if false && controller_watch_armed.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+                let g = base + UI_MANAGERS;
+                let count = read_usize(g + 0x350).map_or(0, |c| (c & 0xffff_ffff) as u32 as i32).clamp(0, 64) as usize;
+                let empty: Vec<usize> = read_usize(g + 0x348)
+                    .map(|array| (0..count).map(|i| array + i * 8).filter(|&s| read_usize(s) == Some(0)).take(4).collect())
+                    .unwrap_or_default();
+                // Only touch the threads' registers when the set changes.
+                if empty != watched_slots {
+                    log::line(&format!(
+                        "[{:8.2}s] UI managers: {count} slot(s); watching empty slot(s) {}.",
+                        started.elapsed().as_secs_f32(),
+                        empty.iter().map(|s| format!("{s:#x}")).collect::<Vec<_>>().join(" ")
+                    ));
+                    let points: Vec<_> = empty.iter().map(|&s| (s, watchpoint::Kind::Write(8))).collect();
+                    let threads = if points.is_empty() { 0 } else { watchpoint::arm(&points) };
+                    log::line(&format!("[{:8.2}s]   armed on {threads} thread(s).", started.elapsed().as_secs_f32()));
+                    watched_slots = empty;
+                }
+                controller_watch_armed = Some(Instant::now());
+            }
+            if heartbeat.elapsed() > Duration::from_secs(5) {
+                heartbeat = Instant::now();
+                log::line(&format!(
+                    "[{:8.2}s] (watcher alive; {} UI manager layer(s) seen since the skip)",
+                    started.elapsed().as_secs_f32(),
+                    known_layers.len()
+                ));
+            }
         }
+        let _ = CONTROLLER_FLAG;
 
         // Step 2c: after the skip, compare .data around the press that dismisses
         // the "connect a controller" dialog (any pad button, or Enter/Space/Shift).
@@ -390,6 +619,20 @@ fn run(base: usize, mode: Mode) {
             if crate::player::STATE.load(Ordering::Acquire) == 2 && !event_logged {
                 log::line(&format!("[{t:8.2}s] the PLAYER event was handled by the screen."));
                 event_logged = true;
+            }
+            let a = crate::assign::STATE.load(Ordering::Acquire);
+            if a >= 2 && !assign_logged {
+                assign_logged = true;
+                log::line(&format!(
+                    "[{t:8.2}s] player 1's controller: {}; pending count now {:?}.",
+                    match a {
+                        2 => "assigned through the game's own code",
+                        3 => "nothing was pending",
+                        4 => "the pending entry was not valid; left alone",
+                        _ => "the assignment code is not the expected code; left alone",
+                    },
+                    read_usize(base + crate::assign::SERVICE + crate::assign::PENDING_COUNT).map(|v| v as u32)
+                ));
             }
             if !on_screen {
                 log::line(&format!(
@@ -617,9 +860,6 @@ fn run(base: usize, mode: Mode) {
                     if on_screen { "" } else { "  (screen gone)" }
                 ));
                 log::line(&format!("      call chain: {key}"));
-                if matches!(mode, Mode::Transition) {
-                    log::line(&format!("      user service +0x564 now {}", bytes_at(base + CONTROLLER_FLAG, 4)));
-                }
                 log::line(&format!("      rcx's vtable {}", rva(base, size, hit.rcx_vtable as usize)));
                 if hit.rdx_read {
                     for (row, chunk) in hit.rdx_bytes.chunks(16).enumerate() {
@@ -693,7 +933,7 @@ fn run(base: usize, mode: Mode) {
         } else {
             gone_since = None;
         }
-        std::thread::sleep(Duration::from_millis(if !watched_inners.is_empty() { 1 } else if seen_boot { 5 } else { 50 }));
+        std::thread::sleep(Duration::from_millis(if !watched_inners.is_empty() || matches!(mode, Mode::Transition) && skip_done { 1 } else if seen_boot { 5 } else { 50 }));
     }
 }
 

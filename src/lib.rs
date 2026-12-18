@@ -13,6 +13,7 @@
 #![cfg(windows)]
 #![cfg_attr(test, allow(dead_code))]
 
+mod assign;
 mod boot_flow;
 mod diff;
 mod gate;
