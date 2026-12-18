@@ -273,6 +273,11 @@ fn run(base: usize, mode: Mode) {
     let mut last_held: Option<String> = None;
     let mut presses_logged = 0u32;
     let mut assign_logged = false;
+    let mut pending_checked = Instant::now();
+    let mut last_pending: Option<String> = None;
+    let mut pending_logs = 0u32;
+    let mut last_cursor: Option<(i32, i32)> = None;
+    let mut mouse_logged: Option<Instant> = None;
     let mut input_checked = Instant::now();
     let mut dialog_seen: Option<Instant> = None;
     let mut dialog_reported = false;
@@ -291,6 +296,42 @@ fn run(base: usize, mode: Mode) {
     let mut screen_since: Option<Instant> = None;
     let mut stalled_logged = false;
     loop {
+        // 0.9.1: the user service's pending list from start-up: count, each
+        // entry's bytes, and the class of objects the entries point to (the
+        // build step asks each one's vt+0xb0 for a state; nonzero = valid).
+        if pending_checked.elapsed() >= Duration::from_millis(5) {
+            pending_checked = Instant::now();
+            let svc = base + crate::assign::SERVICE;
+            let count = read_usize(svc + crate::assign::PENDING_COUNT).map_or(0, |v| v as u32 as usize).min(8);
+            let entries = read_usize(svc + crate::assign::PENDING_COUNT + 4).unwrap_or(0);
+            let mut text = format!("count {count}");
+            for i in 0..count {
+                let e = entries + i * 0x48;
+                text.push_str(&format!("\n      entry {i} at {e:#x}: {}", bytes_at(e, 0x48)));
+                for q in 0..9 {
+                    let Some(p) = read_usize(e + q * 8) else { continue };
+                    let Some(vt) = read_usize(p).filter(|&v| v >= base && v < base + size) else { continue };
+                    text.push_str(&format!(
+                        "\n        +{:#04x} -> object {p:#x} class {} (vt+0xb0 {}, vt+0x18 {})",
+                        q * 8,
+                        rva(base, size, vt),
+                        rva(base, size, read_usize(vt + 0xb0).unwrap_or(0)),
+                        rva(base, size, read_usize(vt + 0x18).unwrap_or(0))
+                    ));
+                }
+            }
+            if last_pending.as_deref() != Some(text.as_str()) && pending_logs < 40 {
+                pending_logs += 1;
+                log::line(&format!("[{:8.2}s] pending list: {text}", started.elapsed().as_secs_f32()));
+                last_pending = Some(text);
+            }
+            let c = crate::input::cursor();
+            if c != last_cursor && last_cursor.is_some() && mouse_logged.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+                mouse_logged = Some(Instant::now());
+                log::line(&format!("[{:8.2}s] MOUSE MOVE to {c:?}", started.elapsed().as_secs_f32()));
+            }
+            last_cursor = c;
+        }
         // SAFETY: the title stays mapped for the life of the process.
         let now = unsafe { boot_flow::sample(base, size) };
 

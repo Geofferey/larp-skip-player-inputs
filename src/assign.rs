@@ -36,7 +36,17 @@ const BLOCK_CODE: [u8; 96] = [
     0x89, 0xDA, 0xE8, 0x01, 0x2A, 0xB6, 0x01, 0xEB, 0xD1, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x10, 0xEB,
 ];
 // The calls in the block (their targets are part of the bytes checked).
+/// The build step: walks the pending entries (each a GameInput device id,
+/// 32 bytes, then the device object at +0x20) and asks each device's current
+/// reading for its gamepad state (larp-hle's `gamepad_state`, vt+0xb0); only
+/// one with a button held is copied into the item. So it waits for a press.
+#[allow(dead_code)]
 const BUILD: usize = 0x006a_ece0;
+/// What the build step does with that entry (+0x6aee88): copy it into the
+/// item (the id, the device object with a reference taken, then defaults).
+const COPY: usize = 0x0221_1310;
+const COPY_CODE: [u8; 16] =
+    [0x56, 0x48, 0x83, 0xEC, 0x20, 0xC5, 0xFC, 0x10, 0x02, 0x48, 0x89, 0xCE, 0xC5, 0xFC, 0x11, 0x01];
 const VALID: usize = 0x006a_ec10;
 const APPLY: usize = 0x0221_1520;
 const ASSIGN: usize = 0x0221_15f0;
@@ -49,10 +59,14 @@ pub static STATE: AtomicU8 = AtomicU8::new(0);
 #[repr(C, align(16))]
 struct Item([u8; 0x80]);
 
-pub fn matches(base: usize) -> bool {
-    crate::boot_flow::readable(base + BLOCK, BLOCK_CODE.len())
+fn code_is(at: usize, code: &[u8]) -> bool {
+    crate::boot_flow::readable(at, code.len())
         // SAFETY: checked readable just before.
-        && unsafe { core::slice::from_raw_parts((base + BLOCK) as *const u8, BLOCK_CODE.len()) } == BLOCK_CODE
+        && unsafe { core::slice::from_raw_parts(at as *const u8, code.len()) } == code
+}
+
+pub fn matches(base: usize) -> bool {
+    code_is(base + BLOCK, &BLOCK_CODE) && code_is(base + COPY, &COPY_CODE)
 }
 
 /// Asks for the assignment on the next frame.
@@ -78,12 +92,14 @@ pub fn on_frame() {
             return;
         }
         let entries = ((svc + PENDING_ENTRIES) as *const usize).read_volatile();
-        let build: unsafe extern "system" fn(usize, *mut Item, u32, usize) = core::mem::transmute(base + BUILD);
+        let copy: unsafe extern "system" fn(*mut Item, usize) = core::mem::transmute(base + COPY);
         let valid: unsafe extern "system" fn(*mut Item) -> u8 = core::mem::transmute(base + VALID);
         let apply: unsafe extern "system" fn(usize, *mut Item) = core::mem::transmute(base + APPLY);
         let assign: unsafe extern "system" fn(usize, *mut Item) = core::mem::transmute(base + ASSIGN);
         let mut item = Item([0; 0x80]);
-        build(svc, &mut item, count, entries);
+        // The first pending entry, as the build step copies it once its
+        // device shows a button: no reading is made up, the press is not needed.
+        copy(&mut item, entries);
         let ok = valid(&mut item) != 0;
         if ok {
             apply(svc, &mut item);

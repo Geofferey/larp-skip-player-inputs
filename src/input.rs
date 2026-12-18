@@ -46,6 +46,18 @@ struct XInputState {
 /// Enter, Space, Left/Right Shift.
 const KEYS: [i32; 4] = [0x0D, 0x20, 0xA0, 0xA1];
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetCursorPos(point: *mut [i32; 2]) -> i32;
+}
+
+/// The cursor position (read only), for logging mouse movement.
+pub fn cursor() -> Option<(i32, i32)> {
+    let mut p = [0i32; 2];
+    // SAFETY: a plain query into a local.
+    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p[0], p[1]))
+}
+
 /// What is held right now, for the log: "key 0x41", "pad 0 buttons 0x1000",
 /// "mouse", or None. Every key and mouse button, every pad, triggers included.
 pub fn held() -> Option<String> {
