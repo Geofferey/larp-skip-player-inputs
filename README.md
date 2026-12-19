@@ -15,7 +15,8 @@ mouse or controller works afterwards as usual.
 ## Install
 
 1. Take `larp_skip_player_inputs.dll` from a release, or build it (below).
-2. Put it in the runner's `mods` folder (for Vodka, `%LOCALAPPDATA%\larp\mods`). Create `mods` if needed.
+2. Put it in the runner's `mods` folder: for Vodka, the `mods` folder beside `vodka.exe`. Create `mods` if needed.
+   Americas Launcher's Mods page can install it for you.
 3. Start the game through the runner as usual.
 
 `LARP_SKIP_PLAYER_INPUTS=0` turns it off. Deleting the DLL removes it.

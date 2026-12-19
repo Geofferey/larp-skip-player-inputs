@@ -21,11 +21,21 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # The SHA-256 list launchers check the download against (Americas Launcher's Mods page reads it).
+      - name: SHA-256 list
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/release/larp_skip_player_inputs.dll -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  larp_skip_player_inputs.dll" | Set-Content -NoNewline -Encoding ascii target/release/SHA256SUMS.txt
+          Get-Content target/release/SHA256SUMS.txt
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: larp_skip_player_inputs
-          path: target/release/larp_skip_player_inputs.dll
+          path: |
+            target/release/larp_skip_player_inputs.dll
+            target/release/SHA256SUMS.txt
 
       # A draft, with the notes in .github/release-notes/<tag>.md: publish it from the Releases page.
       - name: Draft release
@@ -35,4 +45,6 @@ jobs:
           draft: true
           name: Skip Player Inputs ${{ github.ref_name }}
           body_path: .github/release-notes/${{ github.ref_name }}.md
-          files: target/release/larp_skip_player_inputs.dll
+          files: |
+            target/release/larp_skip_player_inputs.dll
+            target/release/SHA256SUMS.txt

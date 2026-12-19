@@ -1,6 +1,6 @@
 [package]
 name = "larp-skip-player-inputs"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 description = "Standalone native mod that skips the ACCOUNT PICKER / PLAYER start screen"
 license = "GPL-3.0-or-later"
